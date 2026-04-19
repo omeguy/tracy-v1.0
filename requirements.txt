@@ -1,0 +1,17 @@
+MetaTrader5
+pandas
+numpy
+keyboard
+schedule
+requests
+colorlog
+python-dotenv
+mysql-connector-python
+redis
+
+fastapi==0.99.1
+pydantic==1.10.13
+starlette==0.27.0
+uvicorn==0.23.2
+
+

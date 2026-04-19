@@ -1,0 +1,78 @@
+services:
+  tracy:
+    image: omegatega/tracy:latest
+    container_name: bot-Tracy
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    environment:
+      # Force the correct INTERNAL mysql port (container-to-container)
+      DB_PORT: "3306"
+      # Optional: ensure docker DNS names are used (safe even if already in .env)
+      DB_HOST: "tracy-mysql"
+      REDIS_HOST: "tracy-redis"
+      REDIS_PORT: "6379"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+    volumes:
+      - mt5-Tracyh:/opt/mt5/wineprefix
+      - ./logs:/app/logs
+    networks:
+      - tracy_bridge
+
+  mysql:
+    image: mysql:8.0
+    container_name: tracy-mysql
+    restart: unless-stopped
+    environment:
+      # Use your app DB values by default (so it matches DB_USER/DB_PASS/DB_NAME)
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-${DB_PASS:-root}}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-${DB_NAME:-bot_registry}}
+      # Optional: create a non-root user if you ever switch DB_USER away from root
+      MYSQL_USER: ${MYSQL_USER:-${DB_USER:-tracy}}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-${DB_PASS:-root}}
+    ports:
+      # Host port can be anything; INTERNAL stays 3306
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - tracy_mysql_data:/var/lib/mysql
+      # - ./mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${MYSQL_ROOT_PASSWORD:-${DB_PASS:-root}}"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    networks:
+      - tracy_bridge
+
+  redis:
+    image: redis:7-alpine
+    container_name: tracy-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - tracy_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 15
+    networks:
+      - tracy_bridge
+
+volumes:
+  tracy_mysql_data:
+  tracy_redis_data:
+  mt5-Tracyh:
+
+networks:
+  tracy_bridge:
+    name: tracy_bridge
+    driver: bridge

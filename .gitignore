@@ -1,0 +1,40 @@
+# -------------------
+# Python
+# -------------------
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environment
+venv/
+
+# Env files (CRITICAL)
+.env
+.env.*
+!.env.example
+
+# Logs
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+*.tar
+*.pid
+
+# MT5 / Wine (if inside project later)
+drive_c/
+*.exe
+*.dll
+
+# IDE
+.vscode/
+.idea/
+
+# Cache / temp
+*.tmp
+*.cache
