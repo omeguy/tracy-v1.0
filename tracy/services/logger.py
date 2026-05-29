@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Optional
-from config.env_config import EnvConfig
+from tracy.config.env_config import EnvConfig
 from tracy.core.app_logger import AppLogger
 
 

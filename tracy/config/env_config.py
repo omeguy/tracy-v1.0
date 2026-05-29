@@ -1,14 +1,15 @@
 # config/env_config.py
 
 from dataclasses import dataclass
-from config.setup_config import (
+from tracy.config.setup_config import (
     AppConfig,
     MT5Config,
     DBConfig,
     TradingConfig,
+    BotParamsConfig,
     BotNodeMap,
     NotificationConfig,
-    RedisConfig,   # 🔥 notification config
+    RedisConfig,
 )
 
 
@@ -18,31 +19,33 @@ class EnvConfig:
     mt5: MT5Config
     db: DBConfig
     trading: TradingConfig
+    bot_params: BotParamsConfig
     botmap: BotNodeMap
     notify: NotificationConfig
-    redis: RedisConfig    # 🔥 NEW
+    redis: RedisConfig
 
     @classmethod
-    def load(cls):
+    def load(cls, *, debug: bool = True):
         cfg = cls(
             app=AppConfig.load(),
             mt5=MT5Config.load(),
             db=DBConfig.load(),
             trading=TradingConfig.load(),
+            bot_params=BotParamsConfig.load(),
             botmap=BotNodeMap.load(),
             notify=NotificationConfig.load(),
-            redis=RedisConfig.load(),   # 🔥 load notify
+            redis=RedisConfig.load(),
         )
 
         # Only print debug if dev mode
-        if cfg.app.mode == "dev":
+        if debug and cfg.app.mode == "dev":
             cfg.debug_print()
 
         return cfg
 
 
     # ----------------------------------------
-    # DEBUG PRINT — DEV MODE ONLY
+    # DEBUG PRINT - DEV MODE ONLY
     # ----------------------------------------
     def debug_print(self):
         print("\n================= ENV CONFIG LOADED =================")
@@ -71,21 +74,20 @@ class EnvConfig:
 
         print(f"\nMT5_LOGIN:        {self.mt5.login}")
         print(f"MT5_SERVER:        {self.mt5.server}")
-        print(f"TIMEFRAME:         {self.mt5.timeframe}")
 
-        print(f"LOT:               {self.trading.lot}")
-        print(f"ENGINE_MAGIC:             {self.trading.magic}")
-        print(f"DEVIATION:         {self.trading.deviation}")
-        print(f"PIP_RANGE:         {self.trading.pip_range}")
-        print(f"TP_PIPS:           {self.trading.tp_pips}")
         print(f"MARKETS:           {self.trading.markets}")
+        print(f"BOT_LOT:           {self.bot_params.values.get('lot')}")
+        print(f"BOT_MAGIC_BASE:    {self.bot_params.values.get('magic')}")
+        print(f"BOT_DEVIATION:     {self.bot_params.values.get('deviation')}")
+        print(f"BOT_TIMEFRAME:     {self.bot_params.values.get('timeframe')}")
+        print(f"BOT_PARAMS_KEYS:   {sorted(self.bot_params.values.keys())}")
 
         print(f"\nBOT_NODE_MAP:      {len(self.botmap.entries)} entries")
         for entry in self.botmap.entries:
             print(f"  - {entry.class_name} | {entry.market} | {entry.symbols}")
 
-        print(f"\nDISCORD_WEBHOOK:   {self.notify.discord_webhook}")
+        print(f"\nDISCORD_WEBHOOK:   {'set' if self.notify.discord_webhook else 'not set'}")
+        print(f"SMTP_SECURITY:     {self.notify.email_security}")
         print(f"EMAIL_TO:          {self.notify.email_to}")
-        print(f"NOTIFY_CHANNEL:    {self.notify.channel}")
         print(f"NOTIFY_CHANNEL:    {self.notify.channel}")
         print("=====================================================\n")

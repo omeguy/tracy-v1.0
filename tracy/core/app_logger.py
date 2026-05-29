@@ -29,7 +29,7 @@ class AppLogger:
         if not env_level:
             raise RuntimeError("LOG_LEVEL missing in environment")
 
-        # Default logger name → BOT_NAME
+        # Default logger name -> BOT_NAME.
         if logger_name is None:
             if not bot_name:
                 raise RuntimeError(
@@ -103,10 +103,17 @@ class AppLogger:
                 self.logger.warning(f"File logging unavailable: {e}")
 
         # -------------------------
+        # In-memory API log capture
+        # -------------------------
+        for handler in logging.getLogger().handlers:
+            if getattr(handler, "_tracy_capture_handler", False):
+                self.logger.addHandler(handler)
+
+        # -------------------------
         # Startup log
         # -------------------------
         self.logger.info(
-            f"Logger initialized — mode={self.mode}, level={env_level}, logger_name={logger_name}"
+            f"Logger initialized - mode={self.mode}, level={env_level}, logger_name={logger_name}"
         )
 
     def get_logger(self):

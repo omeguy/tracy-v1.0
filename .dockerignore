@@ -1,7 +1,12 @@
 .env
+.env.*
+!.env.example
+infra/.env
 env/
+venv/
 logs/
 __pycache__/
+**/__pycache__/
 *.pyc
 *.pyo
 *.pyd

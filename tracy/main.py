@@ -204,6 +204,11 @@ def main(shutdown_event=None):
         except Exception:
             pass
 
+        try:
+            threads.stop_monitoring()
+        except Exception:
+            pass
+
         logger.info("========================================")
         logger.info("       Tracy shutdown complete")
         logger.info("========================================")

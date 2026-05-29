@@ -3,8 +3,12 @@ from datetime import datetime
 from typing import Any, Optional, Tuple
 import threading
 
-import MetaTrader5 as mt5
 import pandas as pd
+
+try:
+    import MetaTrader5 as mt5
+except Exception:
+    mt5 = None
 
 
 @dataclass(slots=True)
@@ -30,14 +34,46 @@ class HistoryFetcher:
     # helpers
     # -------------------------
     def _err(self) -> Tuple[int, str]:
-        code, msg = mt5.last_error()
-        return int(code), str(msg)
+        if mt5 is None:
+            return 0, "mt5_not_available"
+        try:
+            code, msg = mt5.last_error()
+            return int(code or 0), str(msg or "")
+        except Exception as e:
+            return 0, f"last_error_exception:{e}"
 
     def _ensure_connected(self) -> bool:
+        if mt5 is None:
+            return False
         try:
             return mt5.account_info() is not None
         except Exception:
             return False
+
+    def _positions_get(self, *, ticket: Optional[int] = None, symbol: Optional[str] = None):
+        try:
+            if ticket is not None:
+                return mt5.positions_get(ticket=int(ticket))
+            if symbol:
+                return mt5.positions_get(symbol=str(symbol))
+            return mt5.positions_get()
+        except Exception as e:
+            self.logger.error(f"[History] positions_get exception: {e}")
+            return None
+
+    def _history_deals_get(self, date_from: datetime, date_to: datetime, *, group: Optional[str] = None):
+        try:
+            return mt5.history_deals_get(date_from, date_to, group=group) if group else mt5.history_deals_get(date_from, date_to)
+        except Exception as e:
+            self.logger.error(f"[History] history_deals_get exception: {e}")
+            return None
+
+    def _history_orders_get(self, date_from: datetime, date_to: datetime, *, group: Optional[str] = None):
+        try:
+            return mt5.history_orders_get(date_from, date_to, group=group) if group else mt5.history_orders_get(date_from, date_to)
+        except Exception as e:
+            self.logger.error(f"[History] history_orders_get exception: {e}")
+            return None
 
     def _empty_df(self) -> pd.DataFrame:
         return pd.DataFrame()
@@ -86,11 +122,11 @@ class HistoryFetcher:
                 return self._empty_df()
 
             if ticket is not None:
-                pos = mt5.positions_get(ticket=ticket)
+                pos = self._positions_get(ticket=ticket)
             elif symbol:
-                pos = mt5.positions_get(symbol=symbol)
+                pos = self._positions_get(symbol=symbol)
             else:
-                pos = mt5.positions_get()
+                pos = self._positions_get()
 
             if pos is None:
                 code, msg = self._err()
@@ -143,7 +179,7 @@ class HistoryFetcher:
                 return self._empty_df()
 
             group = self._group(symbol)
-            deals = mt5.history_deals_get(date_from, date_to, group=group) if group else mt5.history_deals_get(date_from, date_to)
+            deals = self._history_deals_get(date_from, date_to, group=group)
 
             if deals is None:
                 code, msg = self._err()
@@ -216,7 +252,7 @@ class HistoryFetcher:
                 return self._empty_df()
 
             group = self._group(symbol)
-            orders = mt5.history_orders_get(date_from, date_to, group=group) if group else mt5.history_orders_get(date_from, date_to)
+            orders = self._history_orders_get(date_from, date_to, group=group)
 
             if orders is None:
                 code, msg = self._err()
@@ -325,7 +361,7 @@ class HistoryFetcher:
                     if g_out.empty:
                         continue
                 else:
-                    # Without entry info we can’t reliably decide closed-ness
+                    # Without entry info we cannot reliably decide closed-ness
                     # So we skip (strict mode)
                     continue
 

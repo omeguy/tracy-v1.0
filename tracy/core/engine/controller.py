@@ -174,23 +174,24 @@ class EngineController:
             d = node.decide(now_is_weekend=is_weekend, any_bot_should_trade=False)
 
             # -------------------------------------------------
-            # If forced mode is active, override the output mode
-            # so Engine acts exactly how you commanded.
+            # If forced mode is active, override the effective mode
+            # without mutating PolicyDecision, which is frozen.
             # -------------------------------------------------
+            effective_mode = d.mode
             forced_after = (self._forced_mode or {}).get(node.bot_key)
             if forced_after == "manage_only":
-                d.mode = RunMode.MANAGE_ONLY
+                effective_mode = RunMode.MANAGE_ONLY
             elif forced_after == "sleep":
-                d.mode = RunMode.SLEEP
+                effective_mode = RunMode.SLEEP
             elif forced_after == "trading":
-                d.mode = RunMode.TRADING
+                effective_mode = RunMode.TRADING
 
-            should_run_thread = d.mode in (RunMode.TRADING, RunMode.MANAGE_ONLY, RunMode.SLEEP)
+            should_run_thread = effective_mode in (RunMode.TRADING, RunMode.MANAGE_ONLY, RunMode.SLEEP)
 
             per_bot[node.bot_key] = {
-                "mode": d.mode,
+                "mode": effective_mode,
                 "should_run_thread": should_run_thread,
-                "should_trade": (d.mode == RunMode.TRADING),
+                "should_trade": (effective_mode == RunMode.TRADING),
                 "sleep_seconds": int(getattr(d, "sleep_seconds", 0) or 0),
                 "close_on_stop": node.should_close_positions_on_stop(),
                 "stop_reason": (node.stop_reason().value if node.stop_reason() else None),
@@ -204,14 +205,11 @@ class EngineController:
 
     def should_connect_mt5(self, decisions: Dict[str, Any]) -> bool:
         """
-        Global MT5 connect policy:
-        - connect if ANY bot decision says TRADING or MANAGE_ONLY
-        - optionally: keep connected during SLEEP if next open is soon (future feature)
+        Connect MT5 only while at least one bot is active enough to need live MT5 access.
+        Sleeping/stopped bots should not keep MT5 connected.
         """
-        for v in decisions.values():
-            if v["mode"] in (RunMode.TRADING, RunMode.MANAGE_ONLY):
-                return True
-        return False
+        mt5_modes = {RunMode.TRADING, RunMode.MANAGE_ONLY}
+        return any(v.get("mode") in mt5_modes for v in decisions.values())
 
     # ---------------------------------------
     # Internal helpers

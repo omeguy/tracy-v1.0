@@ -1,109 +1,123 @@
-# bots/dummy/templateBot.py
+# bots/templateBot.py
 
-# ✅ Tracy is your base bot class (it already inherits BotNode behavior)
-# Meaning:
-# - it already has run() loop from BotNode
-# - it already has cache/db/mt5/logger injected by Engine
-# - it already supports modes (WARMUP/TRADING/SLEEP/MANAGE_ONLY)
 from bots.base.tracy import Tracy
 
 
 class TemplateBot(Tracy):
     """
-    ✅ Minimal bot template (no strategy logic inside).
+    Starter template for uploaded strategies.
 
-    This bot is meant to be a clean starting point for new bots.
+    Engine injects these dependencies through Tracy/BotNode:
+      self.mt5          MT5 service wrapper
+      self.config       full parsed EnvConfig
+      self.bot_params   dynamic BOT_PARAMS_JSON dict
+      self.notifier     NotificationHub
+      self.db           DBManager
+      self.logger       app logger
+      self.market       market name from BOT_NODE_MAP
+      self.symbol       symbol from BOT_NODE_MAP
+      self.cache        Redis Cache wrapper
+      self.magic        one engine-assigned base magic for this bot instance
 
-    What you usually change:
-      1) __init__ (optional):
-         - tune how fast the bot loops (loop_interval)
-         - enable/disable optional features like friday preclose
-         - store your bot parameters (risk %, volume, etc)
+    Important BotNode batteries:
+      self.magic_for(slot)        derive owned leg magic from self.magic
+      self.owned_magic_slots()    declare slots this strategy owns
+      self.owned_magics()         actual magic numbers for cleanup/recovery
+      self.set_mode(...)          runtime mode changes
+      self.soft_stop(...)         stop loop without closing positions
+      self.system_stop(...)       cancel/close owned exposure for crash/panic paths
+      self.cache                  heartbeat, open-ticket sets, JSON helpers
+      self.db                     position/order/event persistence helpers
 
-      2) step():
-         - this is where your trading logic goes
-         - it is called ONLY when BotNode decides mode == TRADING
+    Magic slot rule:
+      The engine assigns one base magic per bot. Do not add +1/+2 manually.
+      Use slots instead:
+        self.magic_for(0) -> base*100 + 0
+        self.magic_for(1) -> base*100 + 1
 
-      3) stop_strategy() (optional):
-         - runs AFTER system_stop has done safety cleanup
-         - good for bot-specific cleanup/logs (NOT for closing positions)
+      Example:
+        self.magic = 361
+        self.magic_for(0) == 36100
+        self.magic_for(1) == 36101
+
+      Another bot with self.magic = 362 gets 36200, 36201, ...
+      That prevents overlap while the orchestrator still manages one magic per bot.
     """
 
     def __init__(self, **kwargs):
         """
-        ✅ Runs once when Engine creates the bot.
+        Runs once when Engine creates the bot.
 
-        Engine will call your bot like:
-          bot = TemplateBot(mt5=..., config=..., magic=..., db=..., logger=..., market=..., symbol=..., cache=..., ...)
-
-        Those values land inside **kwargs, and Tracy/BotNode stores them on self:
-          self.mt5, self.config, self.db, self.logger, self.market, self.symbol, self.cache, etc
+        Change loop_interval to control how often step() runs.
+        Keep enable_friday_preclose off unless this strategy uses pending orders
+        that should be canceled near Friday close.
         """
-
-        # ✅ Call parent constructor to correctly initialize the BotNode/Tracy internals
-        # Important knobs here:
-        # - loop_interval: seconds between cycles inside BotNode.run()
-        # - enable_friday_preclose: if True, BotNode may run the Friday cancel-pending hook once/day
         super().__init__(
-            loop_interval=3,              # bot loop runs every 3 seconds (after each cycle)
-            enable_friday_preclose=False, # keep Friday pre-close feature off by default
-            **kwargs,                     # engine-injected dependencies & config
+            loop_interval=3,
+            enable_friday_preclose=False,
+            **kwargs,
         )
 
-        # ✅ Use a single place for magic:
-        # - Engine already passes a magic per bot (in your new engine)
-        # - But we keep a safe fallback to config.trading.magic if needed
-        #
-        # NOTE: magic MUST be > 0 if you want system_stop to close/cancel ONLY this bot’s orders safely.
-        self.magic = int(getattr(getattr(self.config, "trading", None), "magic", 0) or 0)
+        # Read strategy parameters from BOT_PARAMS_JSON.
+        # Required shared keys already validated by config:
+        # lot, deviation, magic, timeframe.
+        self.volume = float(self.bot_params["lot"])
+        self.timeframe = int(self.bot_params["timeframe"])
 
-        # ✅ Log the bot identity so you can confirm Engine created it correctly
+        # Define strategy-owned magic numbers using slots.
+        # Single-leg strategies can use only slot 0.
+        self.magic_entry = self.magic_for(0)
+
+        # Add more slots only when your strategy really has more independent legs.
+        # self.magic_runner = self.magic_for(1)
+        # self.magic_hedge = self.magic_for(2)
+
         self.logger.info(
-            f"[{self.__class__.__name__}] Initialized "
-            f"(market={self.market}, symbol={self.symbol}, bot={self.bot_name}, magic={self.magic})"
+            f"[{self.__class__.__name__}] ready "
+            f"symbol={self.symbol} market={self.market} base_magic={self.magic} "
+            f"entry_magic={self.magic_entry}"
         )
+
+    def owned_magic_slots(self):
+        """
+        Tell BotNode which slot magics belong to this strategy.
+
+        BotNode uses this for:
+          - system_stop pending-order cancellation
+          - system_stop owned-position closing
+          - any future shared recovery/ownership checks
+
+        If you add self.magic_for(1), self.magic_for(2), etc, add the slots here.
+        """
+        return [0]
 
     def step(self):
         """
-        ✅ This method is called by BotNode.run() ONLY when mode == TRADING.
+        Main strategy logic.
 
-        BotNode.run() always does these BEFORE calling step():
-          - sync mode from NodeEngine decision (policy output)
-          - Redis tick / heartbeat (compulsory)
-          - maintenance tick (position monitor + rebuild)
-          - optional Friday pre-close hook
-          - warmup/manage_only checks
+        BotNode calls this only when the policy says mode == TRADING.
+        Before step(), BotNode already handled:
+          - Redis heartbeat/tick
+          - position monitor/rebuild
+          - warmup cycle
+          - sleep/manage-only checks
+          - Friday pre-close hook if enabled
 
-        So step() should be ONLY your strategy/trading logic.
+        Keep this method focused on signal detection and trade actions.
         """
-
-        # Example: do nothing (safe template)
-        # If you leave this empty, bot will run/heartbeat, but never trade.
+        # Example shape:
+        # 1. read price/candles
+        # 2. check risk/spread/session rules
+        # 3. open using your magic slot, e.g. self.magic_entry
+        # 4. store tickets/state if your strategy needs memory
         return
-
-        # ✅ Example structure you’d later add:
-        # tickets = self.cache.get_open_tickets(symbol=self.symbol, limit=100)
-        # if not tickets:
-        #     # open trade
-        # else:
-        #     # manage trade
 
     def stop_strategy(self):
         """
-        ✅ Optional shutdown hook.
+        Optional cleanup hook.
 
-        This runs AFTER BotNode.system_stop() has already:
-          1) stopped the bot loop
-          2) canceled bot-owned pending orders (symbol+magic)
-          3) closed bot-owned positions (symbol+magic)
-
-        So DO NOT close positions here.
-        Use this for:
-          - saving bot state
-          - custom logs
-          - notifications
-          - releasing extra resources
+        This runs after BotNode.system_stop() has already canceled/closed owned
+        exposure during crash/panic cleanup. Do not close positions here.
+        Use this for strategy-local state, logs, or final notifications.
         """
-        self.logger.warning(
-            f"[{self.__class__.__name__}] stop_strategy() → stopping on {self.symbol}"
-        )
+        self.logger.warning(f"[{self.__class__.__name__}] stop_strategy on {self.symbol}")

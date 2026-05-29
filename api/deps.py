@@ -44,7 +44,7 @@ class _MemLogHandler(logging.Handler):
         try:
             ts = time.time()
             msg = self.format(record)
-            # ✅ store the real logger name (Tracy.Main, Tracy.API, etc)
+            # Store the real logger name (Tracy.Main, Tracy.API, etc).
             self._buf.append((ts, record.name, msg))
         except Exception:
             pass
@@ -122,9 +122,10 @@ class EngineSupervisor:
             ep = EngineProc(started_at=time.time())
             self._proc = ep
 
-            # ✅ Attach memory logger to ROOT so AppLogger("Tracy.Main") can't wipe it
+            # Attach memory logger to ROOT so AppLogger("Tracy.Main") cannot remove it.
             root = logging.getLogger()
             h = _MemLogHandler(ep.logs)
+            h._tracy_capture_handler = True
             h.setLevel(logging.DEBUG)
             h.setFormatter(logging.Formatter("%(levelname)s | %(name)s | %(message)s"))
 
@@ -139,8 +140,10 @@ class EngineSupervisor:
             self._log_handler = h
 
             def _run():
+                # Let /engine/start return before MT5 initialization can block the API thread.
+                time.sleep(0.25)
                 try:
-                    # ✅ Make "core", "services", "config" resolvable as top-level modules
+                    # Make "core", "services", and "config" resolvable as top-level modules.
                     try:
                         pkg_root_linux = str((self.project_root / "tracy").resolve())
                     except Exception:
@@ -216,7 +219,7 @@ class EngineSupervisor:
 
             if self._log_handler is not None:
                 try:
-                    # ✅ remove from root (where we attached it)
+                    # Remove from root where we attached it.
                     logging.getLogger().removeHandler(self._log_handler)
                 except Exception:
                     pass

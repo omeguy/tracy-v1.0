@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, List
 import threading
+import re
 
 try:
     import MetaTrader5 as mt5
@@ -34,8 +35,42 @@ class OrderService:
     def _err(self) -> str:
         if mt5 is None:
             return "[MT5_MISSING] MetaTrader5 module not available"
-        code, msg = mt5.last_error()
-        return f"[{code}] {msg}"
+        try:
+            code, msg = mt5.last_error()
+            return f"[{code}] {msg}"
+        except Exception as e:
+            return f"[last_error_exception:{e}]"
+
+    def _fail(self, error: str, **extra) -> Dict[str, Any]:
+        """
+        Stable failure envelope for order operations.
+        Keeps downstream DB/log code from branching on missing keys.
+        """
+        out = {
+            "ok": False,
+            "error": str(error),
+            "retcode": None,
+            "comment": None,
+            "request_id": None,
+            "order": None,
+            "deal": None,
+            "volume": None,
+            "price": None,
+            "bid": None,
+            "ask": None,
+            "raw": None,
+        }
+        out.update(extra)
+        return out
+
+    def _safe_comment(self, comment: str, *, fallback: str = "TRACY") -> str:
+        """
+        MT5 comments are broker-sensitive. Keep them short, ASCII, and free of
+        separators/spaces that some servers reject.
+        """
+        raw = str(comment or fallback).strip()
+        safe = re.sub(r"[^A-Za-z0-9]+", "", raw)
+        return (safe or fallback)[:20]
 
     def _ensure_connected(self) -> bool:
         if mt5 is None:
@@ -58,13 +93,24 @@ class OrderService:
 
         symbol = symbol.strip()
 
-        info = mt5.symbol_info(symbol)
+        try:
+            info = mt5.symbol_info(symbol)
+        except Exception as e:
+            self.logger.error(f"[Orders] symbol_info({symbol}) exception: {e}")
+            return False
+
         if info is None:
             self.logger.error(f"[Orders] Symbol not found: {symbol}. {self._err()}")
             return False
 
         if not info.visible:
-            if not mt5.symbol_select(symbol, True):
+            try:
+                selected = mt5.symbol_select(symbol, True)
+            except Exception as e:
+                self.logger.error(f"[Orders] symbol_select({symbol}) exception: {e}")
+                return False
+
+            if not selected:
                 self.logger.error(f"[Orders] symbol_select({symbol}) failed. {self._err()}")
                 return False
 
@@ -77,7 +123,11 @@ class OrderService:
         if mt5 is None:
             return float(volume)
 
-        info = mt5.symbol_info(symbol)
+        try:
+            info = mt5.symbol_info(symbol)
+        except Exception:
+            return float(volume)
+
         if info is None:
             return float(volume)
 
@@ -96,31 +146,39 @@ class OrderService:
         if mt5 is None:
             self.logger.error("[Orders] _tick_price called but MetaTrader5 module not available")
             return None
-        t = mt5.symbol_info_tick(symbol)
+        try:
+            t = mt5.symbol_info_tick(symbol)
+        except Exception as e:
+            self.logger.error(f"[Orders] symbol_info_tick({symbol}) exception: {e}")
+            return None
+
         if t is None:
             self.logger.error(f"[Orders] symbol_info_tick({symbol}) returned None. {self._err()}")
             return None
         return float(t.ask) if side.upper() == "BUY" else float(t.bid)
 
+    def _positions_get_ticket(self, ticket: int):
+        try:
+            return mt5.positions_get(ticket=int(ticket))
+        except Exception as e:
+            self.logger.error(f"[Orders] positions_get(ticket={ticket}) exception: {e}")
+            return None
+
+    def _orders_get(self, *, symbol: Optional[str] = None):
+        try:
+            if symbol:
+                return mt5.orders_get(symbol=str(symbol))
+            return mt5.orders_get()
+        except Exception as e:
+            self.logger.error(f"[Orders] orders_get exception: {e}")
+            return None
+
     def _result_to_dict(self, result) -> Dict[str, Any]:
         """
-        Always returns stable keys so downstream logging/DB doesn’t crash.
+        Always returns stable keys so downstream logging/DB does not crash.
         """
         if result is None:
-            return {
-                "ok": False,
-                "error": "order_send_returned_none",
-                "retcode": None,
-                "comment": None,
-                "request_id": None,
-                "order": None,
-                "deal": None,
-                "volume": None,
-                "price": None,
-                "bid": None,
-                "ask": None,
-                "raw": None,
-            }
+            return self._fail("order_send_returned_none")
 
         d = result._asdict() if hasattr(result, "_asdict") else {}
         retcode = d.get("retcode")
@@ -131,6 +189,7 @@ class OrderService:
 
         return {
             "ok": ok,
+            "error": None if ok else "trade_rejected",
             "retcode": retcode,
             "comment": d.get("comment"),
             "request_id": d.get("request_id"),
@@ -142,6 +201,17 @@ class OrderService:
             "ask": d.get("ask"),
             "raw": d,
         }
+
+    def _send_order(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Execute mt5.order_send and always return the standard result envelope.
+        """
+        try:
+            result = mt5.order_send(request)
+            return self._result_to_dict(result)
+        except Exception as e:
+            self.logger.error(f"[Orders] order_send exception: {e}")
+            return self._fail("order_send_exception", comment=str(e))
 
     def _order_to_dict(self, o) -> Dict[str, Any]:
         """
@@ -184,26 +254,26 @@ class OrderService:
         Place a market BUY/SELL.
         """
         if not self._require_mt5():
-            return {"ok": False, "error": "mt5_not_available"}
+            return self._fail("mt5_not_available")
 
         with self.lock:
             if not self._ensure_connected():
                 self.logger.error(f"[Orders] MT5 not connected. {self._err()}")
-                return {"ok": False, "error": "not_connected"}
+                return self._fail("not_connected")
 
             symbol = symbol.strip()
             side = side.upper().strip()
 
             if side not in ("BUY", "SELL"):
-                return {"ok": False, "error": "invalid_side", "detail": "side must be BUY or SELL"}
+                return self._fail("invalid_side", detail="side must be BUY or SELL")
 
             if not self.ensure_symbol(symbol):
-                return {"ok": False, "error": "symbol_not_ready"}
+                return self._fail("symbol_not_ready")
 
             volume_n = self._normalize_volume(symbol, volume)
             price = self._tick_price(symbol, side)
             if price is None:
-                return {"ok": False, "error": "no_tick"}
+                return self._fail("no_tick")
 
             order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
 
@@ -215,7 +285,7 @@ class OrderService:
                 "price": price,
                 "deviation": int(deviation),
                 "magic": int(magic),
-                "comment": comment,
+                "comment": self._safe_comment(comment),
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
@@ -225,8 +295,7 @@ class OrderService:
             if tp is not None:
                 request["tp"] = float(tp)
 
-            result = mt5.order_send(request)
-            out = self._result_to_dict(result)
+            out = self._send_order(request)
 
             if not out["ok"]:
                 self.logger.error(
@@ -254,28 +323,28 @@ class OrderService:
         Close an open position by sending a market deal.
         """
         if not self._require_mt5():
-            return {"ok": False, "error": "mt5_not_available"}
+            return self._fail("mt5_not_available")
 
         with self.lock:
             if not self._ensure_connected():
                 self.logger.error(f"[Orders] MT5 not connected. {self._err()}")
-                return {"ok": False, "error": "not_connected"}
+                return self._fail("not_connected")
 
             symbol = symbol.strip()
             side = side.upper().strip()
 
             if side not in ("BUY", "SELL"):
-                return {"ok": False, "error": "invalid_side"}
+                return self._fail("invalid_side")
 
             if not self.ensure_symbol(symbol):
-                return {"ok": False, "error": "symbol_not_ready"}
+                return self._fail("symbol_not_ready")
 
             volume_n = self._normalize_volume(symbol, volume)
 
             order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
             price = self._tick_price(symbol, side)
             if price is None:
-                return {"ok": False, "error": "no_tick"}
+                return self._fail("no_tick")
 
             request = {
                 "action": mt5.TRADE_ACTION_DEAL,
@@ -286,13 +355,12 @@ class OrderService:
                 "price": price,
                 "deviation": int(deviation),
                 "magic": int(magic),
-                "comment": comment,
+                "comment": self._safe_comment(comment, fallback="TRACY_CLOSE"),
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
 
-            result = mt5.order_send(request)
-            out = self._result_to_dict(result)
+            out = self._send_order(request)
 
             if not out["ok"]:
                 self.logger.error(
@@ -317,31 +385,30 @@ class OrderService:
         Modify SL/TP for an existing position.
         """
         if not self._require_mt5():
-            return {"ok": False, "error": "mt5_not_available"}
+            return self._fail("mt5_not_available")
 
         with self.lock:
             if not self._ensure_connected():
                 self.logger.error(f"[Orders] MT5 not connected. {self._err()}")
-                return {"ok": False, "error": "not_connected"}
+                return self._fail("not_connected")
 
             symbol = symbol.strip()
             if not self.ensure_symbol(symbol):
-                return {"ok": False, "error": "symbol_not_ready"}
+                return self._fail("symbol_not_ready")
 
             request = {
                 "action": mt5.TRADE_ACTION_SLTP,
                 "symbol": symbol,
                 "position": int(position_ticket),
                 "magic": int(magic),
-                "comment": comment,
+                "comment": self._safe_comment(comment, fallback="TRACY_SLTP"),
             }
             if sl is not None:
                 request["sl"] = float(sl)
             if tp is not None:
                 request["tp"] = float(tp)
 
-            result = mt5.order_send(request)
-            out = self._result_to_dict(result)
+            out = self._send_order(request)
 
             if not out["ok"]:
                 self.logger.error(
@@ -367,26 +434,26 @@ class OrderService:
         Partially close an open position by ticket.
         """
         if not self._require_mt5():
-            return {"ok": False, "error": "mt5_not_available"}
+            return self._fail("mt5_not_available")
 
         with self.lock:
             if not self._ensure_connected():
                 self.logger.error(f"[Orders] MT5 not connected. {self._err()}")
-                return {"ok": False, "error": "not_connected"}
+                return self._fail("not_connected")
 
             symbol = symbol.strip()
             side = side.upper().strip()
 
             if side not in ("BUY", "SELL"):
-                return {"ok": False, "error": "invalid_side"}
+                return self._fail("invalid_side")
 
             if not self.ensure_symbol(symbol):
-                return {"ok": False, "error": "symbol_not_ready"}
+                return self._fail("symbol_not_ready")
 
-            pos = mt5.positions_get(ticket=int(position_ticket))
+            pos = self._positions_get_ticket(int(position_ticket))
             if not pos or len(pos) == 0:
                 self.logger.error(f"[Orders] Position not found: {position_ticket}. {self._err()}")
-                return {"ok": False, "error": "position_not_found"}
+                return self._fail("position_not_found")
 
             p = pos[0]
             p_symbol = str(getattr(p, "symbol", "")).strip()
@@ -396,21 +463,20 @@ class OrderService:
                 self.logger.error(
                     f"[Orders] Ticket-symbol mismatch: ticket={position_ticket} pos_symbol={p_symbol} != given_symbol={symbol}"
                 )
-                return {"ok": False, "error": "ticket_symbol_mismatch"}
+                return self._fail("ticket_symbol_mismatch")
 
             if p_volume <= 0:
-                return {"ok": False, "error": "position_volume_zero"}
+                return self._fail("position_volume_zero")
 
             close_vol_n = self._normalize_volume(symbol, close_volume)
 
             if close_vol_n <= 0:
-                return {"ok": False, "error": "invalid_close_volume"}
+                return self._fail("invalid_close_volume")
 
             if close_vol_n > p_volume:
                 self.logger.error(f"[Orders] close_volume too large: requested={close_vol_n} > open={p_volume}")
                 return {
-                    "ok": False,
-                    "error": "close_volume_exceeds_open",
+                    **self._fail("close_volume_exceeds_open"),
                     "open_volume": p_volume,
                     "requested_close": close_vol_n,
                 }
@@ -420,7 +486,7 @@ class OrderService:
 
             price = self._tick_price(symbol, close_side)
             if price is None:
-                return {"ok": False, "error": "no_tick"}
+                return self._fail("no_tick")
 
             request = {
                 "action": mt5.TRADE_ACTION_DEAL,
@@ -431,13 +497,12 @@ class OrderService:
                 "price": price,
                 "deviation": int(deviation),
                 "magic": int(magic),
-                "comment": comment,
+                "comment": self._safe_comment(comment, fallback="TRACY_PARTIAL_CLOSE"),
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
 
-            result = mt5.order_send(request)
-            out = self._result_to_dict(result)
+            out = self._send_order(request)
 
             if not out["ok"]:
                 self.logger.error(
@@ -445,7 +510,7 @@ class OrderService:
                 )
             else:
                 self.logger.info(
-                    f"[Orders] partial_close OK: position={position_ticket} closed_vol={close_vol_n} remaining≈{p_volume-close_vol_n}"
+                    f"[Orders] partial_close OK: position={position_ticket} closed_vol={close_vol_n} remaining~={p_volume-close_vol_n}"
                 )
 
             out["position_ticket"] = position_ticket
@@ -478,9 +543,9 @@ class OrderService:
                 symbol = symbol.strip()
                 if not self.ensure_symbol(symbol):
                     return {"ok": False, "error": "symbol_not_ready", "orders": []}
-                raw = mt5.orders_get(symbol=symbol)
+                raw = self._orders_get(symbol=symbol)
             else:
-                raw = mt5.orders_get()
+                raw = self._orders_get()
 
             if raw is None:
                 self.logger.error(f"[Orders] orders_get returned None. {self._err()}")
@@ -506,20 +571,20 @@ class OrderService:
         Cancel (remove) a pending order by ticket.
         """
         if not self._require_mt5():
-            return {"ok": False, "error": "mt5_not_available"}
+            return self._fail("mt5_not_available")
 
         with self.lock:
             if not self._ensure_connected():
                 self.logger.error(f"[Orders] MT5 not connected. {self._err()}")
-                return {"ok": False, "error": "not_connected"}
+                return self._fail("not_connected")
 
             ticket = int(order_ticket)
 
             if symbol is None:
-                raw = mt5.orders_get()
+                raw = self._orders_get()
                 if raw is None:
                     self.logger.error(f"[Orders] orders_get returned None while discovering symbol. {self._err()}")
-                    return {"ok": False, "error": "orders_get_none"}
+                    return self._fail("orders_get_none")
 
                 found_symbol = None
                 found_order = None
@@ -531,7 +596,7 @@ class OrderService:
                         break
 
                 if found_symbol is None:
-                    return {"ok": False, "error": "order_not_found"}
+                    return self._fail("order_not_found")
                 symbol = found_symbol
 
                 # snapshot for traceability (best-effort)
@@ -541,17 +606,16 @@ class OrderService:
 
             symbol = symbol.strip()
             if not self.ensure_symbol(symbol):
-                return {"ok": False, "error": "symbol_not_ready"}
+                return self._fail("symbol_not_ready")
 
             request = {
                 "action": mt5.TRADE_ACTION_REMOVE,
                 "order": ticket,
                 "symbol": symbol,
-                "comment": comment,
+                "comment": self._safe_comment(comment, fallback="TRACY_CANCEL"),
             }
 
-            result = mt5.order_send(request)
-            out = self._result_to_dict(result)
+            out = self._send_order(request)
 
             if not out["ok"]:
                 self.logger.error(
@@ -594,7 +658,7 @@ class OrderService:
             if not self.ensure_symbol(symbol):
                 return {"ok": False, "error": "symbol_not_ready", "canceled": 0, "failed": 0, "results": []}
 
-            raw = mt5.orders_get(symbol=symbol)
+            raw = self._orders_get(symbol=symbol)
             if raw is None:
                 self.logger.error(f"[Orders] orders_get({symbol}) returned None. {self._err()}")
                 return {"ok": False, "error": "orders_get_none", "canceled": 0, "failed": 0, "results": []}
@@ -610,18 +674,17 @@ class OrderService:
                 if o_magic != int(magic):
                     continue
 
-                # ✅ snapshot BEFORE cancel (truth for DB even if cancel fails)
+                # Snapshot before cancel; this is DB truth even if cancel fails.
                 snap = self._order_to_dict(o)
 
                 req = {
                     "action": mt5.TRADE_ACTION_REMOVE,
                     "order": o_ticket,
                     "symbol": symbol,
-                    "comment": comment,
+                    "comment": self._safe_comment(comment, fallback="TRACY_CANCEL"),
                 }
 
-                r = mt5.order_send(req)
-                out = self._result_to_dict(r)
+                out = self._send_order(req)
 
                 # enrich for downstream DB writes
                 out["order_ticket"] = o_ticket

@@ -56,7 +56,7 @@ class Position:
       - Redis is COMPULSORY via injected `cache` dependency:
           if Redis write fails -> raise PositionError
 
-    ✅ NEW:
+    New:
       - DB event logging via db.insert_position_event(...) (best-effort, never blocks trading)
     """
 
@@ -74,6 +74,8 @@ class Position:
     symbol: str
     side01: int             # 0=BUY, 1=SELL (STRICT)
     volume: float
+
+    mt5_lock: Optional[Any] = None
 
     deviation: int = 20
     magic: int = 0
@@ -107,6 +109,54 @@ class Position:
 
     _CLOSED_SEEN: ClassVar[Dict[int, int]] = {}
     _closed_seen_ttl_seconds: ClassVar[int] = 6 * 3600
+
+    @staticmethod
+    def _last_error_text() -> str:
+        if mt5 is None:
+            return "[MT5_MISSING] MetaTrader5 module not available"
+        try:
+            code, msg = mt5.last_error()
+            return f"[{code}] {msg}"
+        except Exception as e:
+            return f"[last_error_exception:{e}]"
+
+    @classmethod
+    def _positions_get_safe(cls, *, logger: Any, ticket: Optional[int] = None, symbol: Optional[str] = None, lock: Optional[Any] = None):
+        def call():
+            if ticket is not None:
+                return mt5.positions_get(ticket=int(ticket))
+            if symbol:
+                return mt5.positions_get(symbol=str(symbol).strip())
+            return mt5.positions_get()
+
+        try:
+            if lock is not None:
+                with lock:
+                    return call()
+            return call()
+        except Exception as e:
+            try:
+                logger.error(f"[Position] positions_get exception: {e}")
+            except Exception:
+                pass
+            return None
+
+    @classmethod
+    def _history_deals_get_safe(cls, *, logger: Any, date_from, date_to, lock: Optional[Any] = None):
+        def call():
+            return mt5.history_deals_get(date_from, date_to)
+
+        try:
+            if lock is not None:
+                with lock:
+                    return call()
+            return call()
+        except Exception as e:
+            try:
+                logger.error(f"[Position] history_deals_get exception: {e}")
+            except Exception:
+                pass
+            return None
 
 
     # -------------------------
@@ -203,14 +253,14 @@ class Position:
         except Exception as e:
             raise PositionError(f"DB upsert_position failed: {e}")
 
-        # Redis (COMPULSORY) — standardized envelope
+        # Redis is compulsory; write a standardized envelope.
         try:
             self.cache.cache_position_snapshot(
                 self._redis_key(),
                 status=self.status,
                 data=self.to_dict(),
                 raw=raw,
-                symbol=self.symbol,   # ✅ symbol-scoped
+                symbol=self.symbol,
             )
         except Exception as e:
             raise PositionError(f"Redis persist failed (COMPULSORY): {e}")
@@ -224,7 +274,7 @@ class Position:
         if self.ticket is None:
             raise PositionError("refresh_from_mt5_position needs a ticket")
 
-        pos = mt5.positions_get(ticket=int(self.ticket))
+        pos = self._positions_get_safe(logger=self.logger, ticket=int(self.ticket), lock=self.mt5_lock)
         if pos is None or len(pos) == 0:
             return None
 
@@ -265,7 +315,7 @@ class Position:
         dt_to = datetime.datetime.now()
         dt_from = dt_to - datetime.timedelta(minutes=int(lookback_minutes))
 
-        deals = mt5.history_deals_get(dt_from, dt_to)
+        deals = self._history_deals_get_safe(logger=self.logger, date_from=dt_from, date_to=dt_to, lock=self.mt5_lock)
         if deals is None:
             return []
 
@@ -296,7 +346,7 @@ class Position:
         if close_deal is None:
             close_deal = sorted(deals, key=lambda x: int(x.get("time", 0)))[-1]
 
-        # ✅ side/type reflect OPEN side (not close side)
+        # side/type reflect the open side, not the close side.
         if open_deal is not None and open_deal.get("type") is not None:
             try:
                 opened_type = int(open_deal.get("type"))
@@ -380,7 +430,7 @@ class Position:
         self.ticket = int(res.get("order"))
         self.deal_open = res.get("deal")
 
-        # ✅ discover actual position ticket (not order ticket)
+        # Discover actual position ticket, not order ticket.
         ticket = self._discover_ticket_after_deal(symbol=self.symbol, magic=int(self.magic))
         if ticket is None:
             # fallback: keep order as ticket only if we have no choice (still better than crashing)
@@ -463,7 +513,7 @@ class Position:
 
         self.deal_close = res.get("deal")
 
-        # ✅ if still open -> partial close
+        # If still open, this is a partial close.
         snap = self.refresh_from_mt5_position()
         if snap is not None:
             self.status = "open"
@@ -538,7 +588,7 @@ class Position:
         }
 
     # =====================================================
-    # ✅ BOT-LEVEL MONITOR
+    # BOT-LEVEL MONITOR
     # =====================================================
     @classmethod
     def monitor_open_positions(
@@ -553,7 +603,10 @@ class Position:
         history_lookback_hours: int = 2,
         limit: int = 5000,
         stop_event: Optional[Any] = None,
-        symbol: Optional[str] = None,  # ✅ optional symbol filter
+        magic: Optional[int] = None,
+        magics: Optional[list[int]] = None,
+        symbol: Optional[str] = None,
+        mt5_lock: Optional[Any] = None,
     ) -> None:
         _require_mt5()
 
@@ -568,11 +621,18 @@ class Position:
         logger.info(
             f"[Position] monitor_open_positions started bot={bot_name} poll={poll_seconds}s"
             + (f" symbol={str(symbol).upper()}" if symbol else "")
+            + (f" magic={int(magic)}" if magic is not None else "")
+            + (f" magics={[int(m) for m in magics]}" if magics else "")
         )
 
         while not should_stop():
             try:
-                tickets = dbm.fetch_open_tickets(limit=int(limit), symbol=(str(symbol).upper() if symbol else None))
+                tickets = dbm.fetch_open_tickets(
+                    limit=int(limit),
+                    symbol=(str(symbol).upper() if symbol else None),
+                    magic=magic,
+                    magics=magics,
+                )
                 if tickets:
                     logger.debug(f"[Position] open tickets ({len(tickets)}): {tickets[:10]}")
 
@@ -585,6 +645,7 @@ class Position:
                         bot_name=bot_name,
                         market=market,
                         history_lookback_hours=int(history_lookback_hours),
+                        mt5_lock=mt5_lock,
                     )
 
             except Exception as e:
@@ -603,14 +664,14 @@ class Position:
         bot_name: str,
         market: str,
         history_lookback_hours: int,
+        mt5_lock: Optional[Any] = None,
     ) -> None:
         _require_mt5()
 
-        pos = mt5.positions_get(ticket=int(ticket))
+        pos = cls._positions_get_safe(logger=logger, ticket=int(ticket), lock=mt5_lock)
 
         if pos is None:
-            code, msg = mt5.last_error()
-            logger.warning(f"[Position] positions_get returned None ticket={ticket} last_error=[{code}] {msg}")
+            logger.warning(f"[Position] positions_get returned None ticket={ticket} last_error={cls._last_error_text()}")
             return
 
         if len(pos) == 0:
@@ -627,6 +688,7 @@ class Position:
                 bot_name=bot_name,
                 market=market,
                 history_lookback_hours=int(history_lookback_hours),
+                mt5_lock=mt5_lock,
             )
             if closed:
                 cls._CLOSED_SEEN[int(ticket)] = now_ts
@@ -726,16 +788,16 @@ class Position:
         bot_name: str,
         market: str,
         history_lookback_hours: int,
+        mt5_lock: Optional[Any] = None,
     ) -> bool:
         _require_mt5()
 
         dt_to = datetime.datetime.now()
         dt_from = dt_to - datetime.timedelta(hours=int(history_lookback_hours))
 
-        deals = mt5.history_deals_get(dt_from, dt_to)
+        deals = cls._history_deals_get_safe(logger=logger, date_from=dt_from, date_to=dt_to, lock=mt5_lock)
         if deals is None:
-            code, msg = mt5.last_error()
-            logger.warning(f"[Position] history_deals_get None ticket={ticket} last_error=[{code}] {msg}")
+            logger.warning(f"[Position] history_deals_get None ticket={ticket} last_error={cls._last_error_text()}")
             return False
 
         pos_deals: List[Dict[str, Any]] = []
@@ -799,7 +861,7 @@ class Position:
 
         dbm.mark_position_closed(int(ticket), close_payload)
 
-        # ✅ event: monitor marked closed
+        # Event: monitor marked closed.
         try:
             fn = getattr(dbm, "insert_position_event", None)
             if fn is not None:
@@ -873,7 +935,7 @@ class Position:
         _require_mt5()
 
         since = int(time.time()) - int(lookback_seconds)
-        pos = mt5.positions_get(symbol=str(symbol).strip())
+        pos = self._positions_get_safe(logger=self.logger, symbol=str(symbol).strip(), lock=self.mt5_lock)
         if not pos:
             return None
 

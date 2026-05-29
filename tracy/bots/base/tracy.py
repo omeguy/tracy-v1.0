@@ -28,14 +28,8 @@ class Tracy(BotNode):
         self.logger.info("------------------------------------------------------------------------------")
 
     def step(self):
-        # Extra safety: even if someone calls step() incorrectly, we don't trade unless TRADING
-        if getattr(self, "mode", None) != BotRunMode.TRADING:
-            return
-        self.run_strategy()
-
-    def run_strategy(self):
         raise NotImplementedError(
-            f"{self.__class__.__name__} must implement run_strategy()"
+            f"{self.__class__.__name__} must implement step()"
         )
 
     def stop_strategy(self):

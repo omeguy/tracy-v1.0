@@ -8,7 +8,7 @@ from typing import Any, Optional, Dict, Tuple, List
 
 import redis
 
-from tracy.config.setup_config import RedisConfig  # ✅ RedisConfig lives here
+from tracy.config.setup_config import RedisConfig
 
 
 class CacheError(Exception):
@@ -48,7 +48,7 @@ class Cache:
       - supports JSON caching, counters, heartbeat
       - supports token-safe locks (acquire/release/refresh)
 
-    ✅ Position caching:
+    Position caching:
       - position snapshot key is symbol-scoped:
           <ns>:<bot>:pos:<SYMBOL>:<ticket>
       - open ticket registry is symbol-scoped (Redis SET):
@@ -248,7 +248,7 @@ class Cache:
             return False
 
     # =========================================================
-    # ✅ Position cache helpers (symbol-scoped)
+    # Position cache helpers (symbol-scoped)
     # =========================================================
     def _pos_key(self, ticket: str, *, symbol: Optional[str] = None) -> str:
         # New key: <ns>:<bot>:pos:<SYMBOL>:<ticket>
@@ -277,11 +277,11 @@ class Cache:
         return self.get_json(self._pos_key(ticket, symbol=None))
 
     # =========================================================
-    # ✅ Open tickets registry (symbol-scoped Redis SET)
+    # Open tickets registry (symbol-scoped Redis SET)
     # =========================================================
     def _open_positions_key(self, *, symbol: str, scope: Optional[str] = None) -> str:
         """
-        Open tickets registry (Redis SET)
+    # Open tickets registry (symbol-scoped Redis SET)
         - legacy:   <ns>:<bot>:pos_open:<SYMBOL>
         - scoped:   <ns>:<bot>:pos_open:<SYMBOL>:<SCOPE>
         """
@@ -311,7 +311,7 @@ class Cache:
 
 
     # -------------------------
-    # ✅ Standardized envelope writer
+    # Standardized envelope writer
     # -------------------------
     def cache_position_snapshot(
         self,
@@ -336,7 +336,7 @@ class Cache:
         "ts": 1700000000
         }
 
-        ✅ If symbol is provided:
+        If symbol is provided:
         - stores snapshot under pos:<SYMBOL>:<ticket>
         - maintains pos_open:<SYMBOL> set (add on open, remove otherwise)
         """

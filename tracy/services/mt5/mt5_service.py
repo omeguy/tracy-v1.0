@@ -13,7 +13,7 @@ try:
 except Exception:
     mt5 = None
 
-from config.setup_config import MT5Config, TradingConfig
+from tracy.config.setup_config import MT5Config, TradingConfig
 
 
 @dataclass(slots=True)
@@ -26,7 +26,7 @@ class MT5Service:
     - Runtime overrides (credentials/markets) live inside this service
     - All MT5 calls guarded by a lock
 
-    ✅ Safe Import:
+    Safe import:
     - If MetaTrader5 isn't installed, this module can still import.
     - Any runtime call that needs MT5 will fail gracefully with logs.
     """
@@ -54,6 +54,14 @@ class MT5Service:
 
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
+    @property
+    def mt5_lock(self) -> threading.RLock:
+        """
+        Shared process-wide MT5 lock for helper services.
+        MT5 is process-global, so order/data/history helpers should use this same lock.
+        """
+        return self._lock
+
     # ---------------------------------------------------------
     # MT5 availability
     # ---------------------------------------------------------
@@ -76,6 +84,27 @@ class MT5Service:
         except Exception as e:
             return f"[last_error_exception:{e}]"
 
+    def _shutdown_terminal_locked(self, *, log: bool = False) -> None:
+        """
+        Best-effort MT5 shutdown.
+        Call only while holding self._lock, or before any competing MT5 calls exist.
+        """
+        if mt5 is None:
+            self.is_connected = False
+            return
+
+        was_connected = bool(self.is_connected)
+        try:
+            mt5.shutdown()
+        except Exception as e:
+            if log:
+                self.logger.warning(f"[MT5] shutdown() warning: {e}")
+        finally:
+            self.is_connected = False
+
+        if log and was_connected:
+            self.logger.info("[MT5] Disconnected.")
+
     # ---------------------------------------------------------
     # SIMPLE / HARD-CODED CONSTRUCTOR (for quick tests)
     # ---------------------------------------------------------
@@ -86,7 +115,6 @@ class MT5Service:
         login: int,
         password: str,
         server: str,
-        timeframe: Optional[int] = None,
         markets: Optional[List[str]] = None,
         symbols: Optional[List[str]] = None,
         logger: Any,
@@ -97,21 +125,9 @@ class MT5Service:
         Build MT5Service without manually constructing MT5Config/TradingConfig.
         Good for quick tests.
         """
-        if timeframe is None:
-            # If MT5 exists, use TIMEFRAME_M15 else fallback to 15
-            tf = 15
-            if mt5 is not None:
-                tf = getattr(mt5, "TIMEFRAME_M15", 15)
-            timeframe = tf
-
-        mt5cfg = MT5Config(login=login, password=password, server=server, timeframe=timeframe)
+        mt5cfg = MT5Config(login=login, password=password, server=server)
 
         tradecfg = TradingConfig(
-            symbols=symbols or ["EURUSD"],
-            lot=0.01,
-            deviation=10,
-            pip_range=10,
-            tp_pips=None,
             markets=markets or [],
         )
 
@@ -145,10 +161,10 @@ class MT5Service:
     # ---------------------------------------------------------
     def set_credentials(self, *, login: int, password: str, server: str) -> None:
         with self._lock:
+            self._shutdown_terminal_locked(log=False)
             self._login_override = login
             self._password_override = password
             self._server_override = server
-            self.is_connected = False
 
     def set_markets(self, markets: List[str]) -> None:
         with self._lock:
@@ -174,11 +190,8 @@ class MT5Service:
                 try:
                     self.logger.info(f"[MT5] Connecting (attempt {attempt}/{self.max_retries})...")
 
-                    # clean previous session
-                    try:
-                        mt5.shutdown()
-                    except Exception:
-                        pass
+                    # Clean previous or half-initialized sessions before every attempt.
+                    self._shutdown_terminal_locked(log=False)
 
                     if not mt5.initialize():
                         code, msg = mt5.last_error()
@@ -188,6 +201,7 @@ class MT5Service:
                     if not mt5.login(acc, pwd, srv):
                         code, msg = mt5.last_error()
                         self.logger.error(f"[MT5] login({acc}) failed [{code}] {msg}")
+                        self._shutdown_terminal_locked(log=False)
                         raise RuntimeError(msg)
 
                     info = mt5.account_info()
@@ -202,7 +216,7 @@ class MT5Service:
                     return True
 
                 except Exception as e:
-                    self.is_connected = False
+                    self._shutdown_terminal_locked(log=False)
                     self.logger.error(f"[MT5] Connect attempt failed: {e}")
                     if attempt < self.max_retries:
                         self.logger.info(f"[MT5] Retrying in {self.retry_delay}s...")
@@ -289,7 +303,7 @@ class MT5Service:
         return max(0, int((delta_seconds + 59) // 60))
 
     def _next_weekday(self, dt_utc: datetime) -> datetime:
-        """Move forward to the next Mon–Fri day (keeps time)."""
+        """Move forward to the next Mon-Fri day (keeps time)."""
         out = dt_utc
         while out.weekday() in (5, 6):  # Sat/Sun
             out += timedelta(days=1)
@@ -308,7 +322,7 @@ class MT5Service:
         return candidate
 
     def _stocks_next_open_utc(self, now_utc: datetime) -> datetime:
-        """Rough US equities open: 13:30 UTC Mon–Fri."""
+        """Rough US equities open: 13:30 UTC Mon-Fri."""
         base = now_utc.replace(second=0, microsecond=0)
 
         d = self._next_weekday(base)  # weekend -> weekday
@@ -321,7 +335,7 @@ class MT5Service:
         return d.replace(hour=13, minute=30)
 
     def _stocks_next_close_utc(self, now_utc: datetime) -> datetime:
-        """Rough US equities close: 20:00 UTC Mon–Fri (next trading close)."""
+        """Rough US equities close: 20:00 UTC Mon-Fri (next trading close)."""
         base = now_utc.replace(second=0, microsecond=0)
 
         if base.weekday() in (5, 6):
@@ -376,7 +390,7 @@ class MT5Service:
                 # crypto has no close in this model
 
             elif m == "stocks":
-                # Rough US equities: 13:30–20:00 UTC, Mon-Fri
+                # Rough US equities: 13:30-20:00 UTC, Mon-Fri
                 if weekday in (0, 1, 2, 3, 4):
                     after_open = (hour > 13) or (hour == 13 and minute >= 30)
                     before_close = (hour < 20)  # 20:00 is closed
@@ -493,14 +507,20 @@ class MT5Service:
         if not self._require_mt5(where="positions_get"):
             return None
 
-        try:
-            if symbol:
-                return mt5.positions_get(symbol=str(symbol))
-            return mt5.positions_get()
-        except Exception as e:
-            self.logger.error(f"[MT5Service] positions_get failed: {e}")
-            self.logger.debug(traceback.format_exc())
-            return None
+        with self._lock:
+            if not self.ensure_connection():
+                self.logger.error("[MT5Service] positions_get(): not connected.")
+                return None
+
+            try:
+                if symbol:
+                    return mt5.positions_get(symbol=str(symbol))
+                return mt5.positions_get()
+            except Exception as e:
+                self.logger.error(f"[MT5Service] positions_get failed: {e}")
+                self.logger.debug(traceback.format_exc())
+                self.is_connected = False
+                return None
 
     def orders_get(self, *, symbol: Optional[str] = None):
         """
@@ -509,14 +529,60 @@ class MT5Service:
         if not self._require_mt5(where="orders_get"):
             return None
 
-        try:
-            if symbol:
-                return mt5.orders_get(symbol=str(symbol))
-            return mt5.orders_get()
-        except Exception as e:
-            self.logger.error(f"[MT5Service] orders_get failed: {e}")
-            self.logger.debug(traceback.format_exc())
+        with self._lock:
+            if not self.ensure_connection():
+                self.logger.error("[MT5Service] orders_get(): not connected.")
+                return None
+
+            try:
+                if symbol:
+                    return mt5.orders_get(symbol=str(symbol))
+                return mt5.orders_get()
+            except Exception as e:
+                self.logger.error(f"[MT5Service] orders_get failed: {e}")
+                self.logger.debug(traceback.format_exc())
+                self.is_connected = False
+                return None
+
+    def symbol_info(self, symbol: str):
+        """
+        Wrapper for MetaTrader5.symbol_info with connection and lock handling.
+        """
+        if not self._require_mt5(where="symbol_info"):
             return None
+
+        with self._lock:
+            if not self.ensure_connection():
+                self.logger.error("[MT5Service] symbol_info(): not connected.")
+                return None
+
+            try:
+                return mt5.symbol_info(str(symbol).strip())
+            except Exception as e:
+                self.logger.error(f"[MT5Service] symbol_info({symbol}) failed: {e}")
+                self.logger.debug(traceback.format_exc())
+                self.is_connected = False
+                return None
+
+    def symbol_info_tick(self, symbol: str):
+        """
+        Wrapper for MetaTrader5.symbol_info_tick with connection and lock handling.
+        """
+        if not self._require_mt5(where="symbol_info_tick"):
+            return None
+
+        with self._lock:
+            if not self.ensure_connection():
+                self.logger.error("[MT5Service] symbol_info_tick(): not connected.")
+                return None
+
+            try:
+                return mt5.symbol_info_tick(str(symbol).strip())
+            except Exception as e:
+                self.logger.error(f"[MT5Service] symbol_info_tick({symbol}) failed: {e}")
+                self.logger.debug(traceback.format_exc())
+                self.is_connected = False
+                return None
 
     def last_error(self) -> Tuple[int, str]:
         """
@@ -543,13 +609,7 @@ class MT5Service:
             return
 
         with self._lock:
-            if self.is_connected:
-                try:
-                    mt5.shutdown()
-                except Exception:
-                    pass
-                self.is_connected = False
-                self.logger.info("[MT5] Disconnected.")
+            self._shutdown_terminal_locked(log=True)
 
     def shutdown(self):
         self.disconnect()

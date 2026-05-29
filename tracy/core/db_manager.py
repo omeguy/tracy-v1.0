@@ -17,7 +17,7 @@ def _safe_name(name: str) -> str:
 
 
 def _mk_identity_key(strategy: str, market: str, symbol: str) -> str:
-    # ✅ match engine helper: market lower, symbol upper
+    # Match engine helper: market lower, symbol upper.
     return f"{(strategy or '').strip()}:{(market or '').strip().lower()}:{(symbol or '').strip().upper()}"
 
 
@@ -26,8 +26,8 @@ class DBManager:
     """
     High-level DB manager:
     - Engine-prefixed tables (per BOT_NAME)
-    - ✅ ONE bot registry table per engine (NOT per bot)
-    - ✅ Magic allocation helpers (DB wins on restart)
+    - One bot registry table per engine, not per bot
+    - Magic allocation helpers; DB wins on restart
     """
     db: DB
     logger: Any
@@ -185,7 +185,7 @@ class DBManager:
         );
         """
 
-        # ✅ BOT REGISTRY (safe: no UNIQUE(magic))
+        # Bot registry. Safe: no UNIQUE(magic).
         sql_registry = f"""
         CREATE TABLE IF NOT EXISTS `{registry_table}` (
             id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -275,7 +275,7 @@ class DBManager:
             raise RuntimeError(msg)
 
     # =====================================================
-    # BOT REGISTRY HELPERS
+        # Bot registry. Safe: no UNIQUE(magic).
     # =====================================================
     def fetch_registry_all(self) -> List[Dict[str, Any]]:
         t = self._bot_registry_table()
@@ -679,23 +679,130 @@ class DBManager:
         )
         self.db.execute(sql, params)
 
+    def fetch_orders(
+        self,
+        *,
+        limit: int = 500,
+        symbol: Optional[str] = None,
+        magic: Optional[int] = None,
+        magics: Optional[List[int]] = None,
+        status: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        t = self._orders_table()
+
+        limit = max(1, min(int(limit or 500), 5000))
+
+        where = []
+        params: List[Any] = []
+
+        if symbol:
+            where.append("symbol=%s")
+            params.append(str(symbol).upper())
+
+        if magic is not None:
+            where.append("magic=%s")
+            params.append(int(magic))
+
+        owned_magics: List[int] = []
+        if magics is not None:
+            owned_magics = [int(m) for m in magics if int(m) != 0]
+
+        if owned_magics:
+            placeholders = ",".join(["%s"] * len(owned_magics))
+            where.append(f"magic IN ({placeholders})")
+            params.extend(owned_magics)
+
+        if status:
+            where.append("status=%s")
+            params.append(str(status).lower())
+
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        sql = f"""
+        SELECT *
+        FROM `{t}`
+        {where_sql}
+        ORDER BY updated_at DESC
+        LIMIT %s
+        """
+        params.append(limit)
+
+        rows = self.db.fetchall(sql, tuple(params), as_dict=True)
+        return rows or []
+
+    def fetch_orders_for_bot_key(
+        self,
+        *,
+        bot_key: str,
+        limit: int = 500,
+        status: Optional[str] = None,
+        symbol: Optional[str] = None,
+        magics: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Prefer explicit owned magics because strategies can derive leg magics from the base bot magic.
+        Fallback uses the last ':' chunk for older callers/status payloads.
+        """
+        if not bot_key:
+            return []
+
+        owned_magics = [int(m) for m in (magics or []) if int(m) != 0]
+        if owned_magics:
+            return self.fetch_orders(
+                limit=limit,
+                symbol=symbol,
+                magics=owned_magics,
+                status=status,
+            )
+
+        magic = None
+        try:
+            magic = int(str(bot_key).split(":")[-1])
+        except Exception:
+            magic = None
+
+        if magic is None:
+            return []
+
+        return self.fetch_orders(
+            limit=limit,
+            symbol=symbol,
+            magic=magic,
+            status=status,
+        )
+
     # =====================================================
     # READ HELPERS
     # =====================================================
-    def fetch_open_tickets(self, limit: int = 5000, symbol: Optional[str] = None):
+    def fetch_open_tickets(
+        self,
+        limit: int = 5000,
+        symbol: Optional[str] = None,
+        magic: Optional[int] = None,
+        magics: Optional[List[int]] = None,
+    ):
         t = self._positions_table()
+
+        where = ["status='open'"]
+        params: List[Any] = []
+
         if symbol:
-            rows = self.db.fetchall(
-                f"SELECT ticket FROM `{t}` WHERE status='open' AND symbol=%s ORDER BY updated_at DESC LIMIT %s",
-                (str(symbol).upper(), int(limit)),
-                as_dict=True
-            )
-        else:
-            rows = self.db.fetchall(
-                f"SELECT ticket FROM `{t}` WHERE status='open' ORDER BY updated_at DESC LIMIT %s",
-                (int(limit),),
-                as_dict=True
-            )
+            where.append("symbol=%s")
+            params.append(str(symbol).upper())
+
+        owned_magics: List[int] = []
+        if magics is not None:
+            owned_magics = [int(m) for m in magics if int(m) != 0]
+        elif magic is not None:
+            owned_magics = [int(magic)]
+
+        if owned_magics:
+            placeholders = ",".join(["%s"] * len(owned_magics))
+            where.append(f"magic IN ({placeholders})")
+            params.extend(owned_magics)
+
+        params.append(int(limit))
+        sql = f"SELECT ticket FROM `{t}` WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT %s"
+        rows = self.db.fetchall(sql, tuple(params), as_dict=True)
         return [int(r["ticket"]) for r in rows] if rows else []
 
     # =====================================================
@@ -757,7 +864,7 @@ class DBManager:
             error_message
         )
         self.db.execute(sql, params)
-        self.logger.error(f"[DBManager] ESCALATED → {bot_class} | {symbol}/{market} | {error_message}")
+        self.logger.error(f"[DBManager] ESCALATED -> {bot_class} | {symbol}/{market} | {error_message}")
 
     def resolve_issue(self, issue_id: int, notes: Optional[str] = None):
         row = self.db.fetchone(
@@ -796,6 +903,7 @@ class DBManager:
         limit: int = 500,
         symbol: Optional[str] = None,
         magic: Optional[int] = None,
+        magics: Optional[List[int]] = None,
         status: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         t = self._positions_table()
@@ -812,6 +920,15 @@ class DBManager:
         if magic is not None:
             where.append("magic=%s")
             params.append(int(magic))
+
+        owned_magics: List[int] = []
+        if magics is not None:
+            owned_magics = [int(m) for m in magics if int(m) != 0]
+
+        if owned_magics:
+            placeholders = ",".join(["%s"] * len(owned_magics))
+            where.append(f"magic IN ({placeholders})")
+            params.extend(owned_magics)
 
         if status:
             where.append("status=%s")
@@ -838,13 +955,24 @@ class DBManager:
         limit: int = 500,
         status: Optional[str] = None,
         symbol: Optional[str] = None,
+        magics: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
         """
         bot_key format (engine): strategy:market:symbol:magic
-        We use the last ':' chunk as magic, since positions table stores magic.
+        Prefer explicit owned magics because strategies can derive leg magics from the base bot magic.
+        Fallback uses the last ':' chunk for older callers/status payloads.
         """
         if not bot_key:
             return []
+
+        owned_magics = [int(m) for m in (magics or []) if int(m) != 0]
+        if owned_magics:
+            return self.fetch_positions(
+                limit=limit,
+                symbol=symbol,
+                magics=owned_magics,
+                status=status,
+            )
 
         magic = None
         try:

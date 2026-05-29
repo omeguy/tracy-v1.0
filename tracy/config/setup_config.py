@@ -1,8 +1,33 @@
+import json
 from dataclasses import dataclass, field
-from typing import List, Optional
-import MetaTrader5 as mt5
+from typing import Any, Dict, List, Optional
 
-from .loader import env, env_int, env_float, env_list
+try:
+    import MetaTrader5 as mt5
+except Exception:
+    mt5 = None
+
+from .loader import env, env_int, env_list
+
+
+def env_json_dict(key: str) -> Dict[str, Any]:
+    """
+    Read a JSON object from env for dynamic strategy parameters.
+    Example: BOT_PARAMS_JSON={"lot":0.01,"deviation":10,"magic":10000,"timeframe":"M15","max_spread_points":0}
+    """
+    raw = env(key)
+    if not raw:
+        return {}
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{key} must be valid JSON: {e}") from e
+
+    if not isinstance(data, dict):
+        raise ValueError(f"{key} must be a JSON object")
+
+    return data
 
 
 # ============================================================
@@ -131,13 +156,13 @@ class RedisConfig:
 # MT5 CONFIG
 # ============================================================
 TIMEFRAME_MAP = {
-    "M1": mt5.TIMEFRAME_M1,
-    "M5": mt5.TIMEFRAME_M5,
-    "M15": mt5.TIMEFRAME_M15,
-    "M30": mt5.TIMEFRAME_M30,
-    "H1": mt5.TIMEFRAME_H1,
-    "H4": mt5.TIMEFRAME_H4,
-    "D1": mt5.TIMEFRAME_D1,
+    "M1": getattr(mt5, "TIMEFRAME_M1", 1),
+    "M5": getattr(mt5, "TIMEFRAME_M5", 5),
+    "M15": getattr(mt5, "TIMEFRAME_M15", 15),
+    "M30": getattr(mt5, "TIMEFRAME_M30", 30),
+    "H1": getattr(mt5, "TIMEFRAME_H1", 60),
+    "H4": getattr(mt5, "TIMEFRAME_H4", 240),
+    "D1": getattr(mt5, "TIMEFRAME_D1", 1440),
 }
 
 
@@ -156,13 +181,13 @@ def parse_timeframe(raw: Optional[str]) -> Optional[int]:
 
     if raw.isdigit():
         numeric_tf = {
-            1: mt5.TIMEFRAME_M1,
-            5: mt5.TIMEFRAME_M5,
-            15: mt5.TIMEFRAME_M15,
-            30: mt5.TIMEFRAME_M30,
-            60: mt5.TIMEFRAME_H1,
-            240: mt5.TIMEFRAME_H4,
-            1440: mt5.TIMEFRAME_D1,
+            1: TIMEFRAME_MAP["M1"],
+            5: TIMEFRAME_MAP["M5"],
+            15: TIMEFRAME_MAP["M15"],
+            30: TIMEFRAME_MAP["M30"],
+            60: TIMEFRAME_MAP["H1"],
+            240: TIMEFRAME_MAP["H4"],
+            1440: TIMEFRAME_MAP["D1"],
         }
         return numeric_tf.get(int(raw))
 
@@ -174,11 +199,9 @@ class MT5Config:
     login: int
     password: str
     server: str
-    timeframe: Optional[int]
 
     @classmethod
     def load(cls) -> "MT5Config":
-        raw_tf = env("MT5_TIMEFRAME") or env("TIMEFRAME")
         login = env_int("MT5_LOGIN")
         if login is None:
             raise ValueError("MT5_LOGIN is required")
@@ -187,7 +210,6 @@ class MT5Config:
             login=login,
             password=env("MT5_PASSWORD") or "",
             server=env("MT5_SERVER") or "",
-            timeframe=parse_timeframe(raw_tf),
         )
 
 
@@ -196,24 +218,56 @@ class MT5Config:
 # ============================================================
 @dataclass(frozen=True, slots=True)
 class TradingConfig:
-    lot: float
-    deviation: int
-    magic: int              # ✅ NEW
-    pip_range: int
-    tp_pips: Optional[int]
     markets: List[str] = field(default_factory=list)
 
     @classmethod
     def load(cls) -> "TradingConfig":
-
         return cls(
-            lot=env_float("LOT") or 0.01,
-            deviation=env_int("DEVIATION") or 10,
-            magic=env_int("MAGIC") or 0,          # ✅ NEW
-            pip_range=env_int("PIP_RANGE") or 10,
-            tp_pips=env_int("TP_PIPS"),
             markets=env_list("MARKETS"),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class BotParamsConfig:
+    """
+    Dynamic bot parameters passed to strategies as self.bot_params.
+    Keep bot-specific knobs here instead of scattering them across core config.
+    Required shared keys:
+      - lot: trade volume used by strategies
+      - deviation: MT5 order deviation
+      - magic: engine base magic used for dynamic per-bot magic allocation
+      - timeframe: candle timeframe used by strategies (example: M15)
+    """
+    values: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls) -> "BotParamsConfig":
+        values = env_json_dict("BOT_PARAMS_JSON")
+
+        missing = [key for key in ("lot", "deviation", "magic", "timeframe") if key not in values]
+        if missing:
+            raise ValueError(f"BOT_PARAMS_JSON missing required key(s): {', '.join(missing)}")
+
+        try:
+            values["lot"] = float(values["lot"])
+            values["deviation"] = int(values["deviation"])
+            values["magic"] = int(values["magic"])
+        except (TypeError, ValueError) as e:
+            raise ValueError("BOT_PARAMS_JSON keys lot, deviation, and magic must be numeric") from e
+
+        timeframe = parse_timeframe(str(values["timeframe"]))
+        if timeframe is None:
+            raise ValueError("BOT_PARAMS_JSON timeframe must be a valid MT5 timeframe")
+        values["timeframe"] = int(timeframe)
+
+        if values["lot"] <= 0:
+            raise ValueError("BOT_PARAMS_JSON lot must be greater than 0")
+        if values["deviation"] < 0:
+            raise ValueError("BOT_PARAMS_JSON deviation must be 0 or greater")
+        if values["magic"] <= 0:
+            raise ValueError("BOT_PARAMS_JSON magic must be greater than 0")
+
+        return cls(values=values)
 
 
 
@@ -226,6 +280,7 @@ class NotificationConfig:
     discord_webhook: Optional[str]
     email_host: Optional[str]
     email_port: Optional[int]
+    email_security: str
     email_user: Optional[str]
     email_pass: Optional[str]
     email_from: Optional[str]
@@ -236,19 +291,56 @@ class NotificationConfig:
         ch = env("NOTIFY_CHANNEL")
         if not ch:
             raise ValueError("NOTIFY_CHANNEL is required (e.g. discord or email)")
+        channels = [x.strip().lower() for x in str(ch).split(",") if x.strip()]
+        if not channels:
+            raise ValueError("NOTIFY_CHANNEL is required (e.g. discord or email)")
+        unknown = [x for x in channels if x not in ("discord", "email")]
+        if unknown:
+            raise ValueError(f"NOTIFY_CHANNEL contains unknown channel(s): {', '.join(unknown)}")
+        channel = ",".join(channels)
+        email_security = (env("SMTP_SECURITY") or env("EMAIL_SMTP_SECURITY") or "starttls").strip().lower()
+        if email_security not in ("starttls", "ssl", "none"):
+            raise ValueError("SMTP_SECURITY must be one of: starttls, ssl, none")
+
+        email_host = env("SMTP_HOST") or env("EMAIL_SMTP_HOST")
+        email_port = env_int("SMTP_PORT") or env_int("EMAIL_SMTP_PORT")
+        email_user = env("SMTP_USER") or env("EMAIL_SMTP_USER")
+        email_pass = env("SMTP_PASS") or env("EMAIL_SMTP_PASSWORD")
+        email_from = env("EMAIL_FROM")
+        email_to = env_list("EMAIL_TO")
+
+        if "email" in channels:
+            missing = []
+            if not email_host:
+                missing.append("SMTP_HOST")
+            if not email_port:
+                missing.append("SMTP_PORT")
+            if not email_user:
+                missing.append("SMTP_USER")
+            if not email_pass:
+                missing.append("SMTP_PASS")
+            if not email_from:
+                missing.append("EMAIL_FROM")
+            if not email_to:
+                missing.append("EMAIL_TO")
+            if missing:
+                raise ValueError(f"Email notification config missing: {', '.join(missing)}")
+
+        if "discord" in channels and not env("DISCORD_WEBHOOK_URL"):
+            raise ValueError("Discord notification config missing: DISCORD_WEBHOOK_URL")
 
         return cls(
-            channel=str(ch).strip().lower(),
+            channel=channel,
             discord_webhook=env("DISCORD_WEBHOOK_URL"),
 
             # supports both naming styles
-            email_host=env("SMTP_HOST") or env("EMAIL_SMTP_HOST"),
-            email_port=env_int("SMTP_PORT") or env_int("EMAIL_SMTP_PORT"),
-            email_user=env("SMTP_USER") or env("EMAIL_SMTP_USER"),
-            email_pass=env("SMTP_PASS") or env("EMAIL_SMTP_PASSWORD"),
-
-            email_from=env("EMAIL_FROM"),
-            email_to=env_list("EMAIL_TO"),
+            email_host=email_host,
+            email_port=email_port,
+            email_security=email_security,
+            email_user=email_user,
+            email_pass=email_pass,
+            email_from=email_from,
+            email_to=email_to,
         )
 
 

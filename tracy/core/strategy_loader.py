@@ -1,6 +1,6 @@
-import types
 import sys
-from typing import Any
+import types
+
 
 class StrategyLoader:
 
@@ -10,10 +10,10 @@ class StrategyLoader:
             """
             SELECT class_name, python_code, approved
             FROM strategies
-            WHERE name=%s
+            WHERE name=%s OR strategy_map_name=%s
             LIMIT 1
             """,
-            (strategy_name,)
+            (strategy_name, strategy_name),
         )
 
         if not row:
@@ -29,15 +29,25 @@ class StrategyLoader:
 
         logger.info(f"[StrategyLoader] Loading strategy from DB -> {strategy_name}")
 
-        # ✅ Compile into an in-memory module
-        module = types.ModuleType(strategy_name)
+        if not str(python_code or "").strip():
+            raise RuntimeError(f"Strategy '{strategy_name}' has empty python_code")
 
-        # ✅ THIS is the fix: register module so dataclasses/typing can resolve __module__
+        # Compile into an in-memory module.
+        module_name = str(strategy_name)
+        module = types.ModuleType(module_name)
+
+        # Register the module so dataclasses/typing can resolve __module__.
         sys.modules[module.__name__] = module
 
-        exec(python_code, module.__dict__)
+        try:
+            exec(python_code, module.__dict__)
+        except Exception:
+            # Keep successful import behavior unchanged, but remove broken half-loaded modules.
+            sys.modules.pop(module.__name__, None)
+            raise
 
         if not hasattr(module, class_name):
+            sys.modules.pop(module.__name__, None)
             raise RuntimeError(
                 f"Strategy '{strategy_name}' is missing class '{class_name}'"
             )

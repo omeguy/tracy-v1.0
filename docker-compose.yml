@@ -2,7 +2,7 @@ version: "3.9"
 
 services:
   tracy:
-    image: omegatega/tracy:latest
+    image: tracy:latest
     container_name: bot-Tracy
     restart: unless-stopped
     env_file:

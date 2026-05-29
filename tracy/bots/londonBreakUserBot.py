@@ -78,29 +78,33 @@ class LondonBreakUserBot(Tracy):
         # -----------------------------
         # Tools
         # -----------------------------
-        self.df = DataFetcher(logger=self.logger)
-
-        # ✅ We still inject OrderService into Position objects for OPEN/CLOSE/MODIFY,
+        # Share MT5Service's process-wide lock across data and order helpers.
+        self._mt5_lock = getattr(self.mt5, "mt5_lock", None) or getattr(self.mt5, "_lock", None)
+        self.df = DataFetcher(logger=self.logger, lock=self._mt5_lock) if self._mt5_lock is not None else DataFetcher(logger=self.logger)
+        # We still inject OrderService into Position objects for OPEN/CLOSE/MODIFY,
         # but the BOT never calls OrderService directly for modifications.
-        self.orders = OrderService(logger=self.logger)
+        self.orders = OrderService(logger=self.logger, lock=self._mt5_lock) if self._mt5_lock is not None else OrderService(logger=self.logger)
 
         # -----------------------------
         # Config values (with safe defaults)
         # -----------------------------
-        if getattr(getattr(self.config, "mt5", None), "timeframe", None) is None:
-            raise ValueError("MT5 timeframe is missing (config.mt5.timeframe)")
+        if "timeframe" not in self.bot_params:
+            raise ValueError("Bot timeframe is missing (BOT_PARAMS_JSON timeframe)")
 
-        self.timeframe = int(self.config.mt5.timeframe)
+        self.timeframe = int(self.bot_params["timeframe"])
 
-        if getattr(getattr(self.config, "trading", None), "lot", None) is None:
-            raise ValueError("Trading lot is missing (config.trading.lot)")
+        if "lot" not in self.bot_params:
+            raise ValueError("Bot lot is missing (BOT_PARAMS_JSON lot)")
 
-        self.volume = float(self.config.trading.lot)
+        self.volume = float(self.bot_params["lot"])
 
-        if getattr(getattr(self.config, "trading", None), "deviation", None) is None:
-            raise ValueError("Deviation is missing (config.trading.deviation)")
+        if "deviation" not in self.bot_params:
+            raise ValueError("Bot deviation is missing (BOT_PARAMS_JSON deviation)")
 
-        self.deviation = int(self.config.trading.deviation)
+        self.deviation = int(self.bot_params["deviation"])
+        # Optional spread gate. 0 disables the filter until you choose a live threshold.
+        self.max_spread_points = float(self.bot_params.get("max_spread_points", 0) or 0)
+        self._last_spread_block_log = 0.0
 
         # Box window 22:00 -> 02:00
         self.range_end_hour = 2
@@ -108,7 +112,7 @@ class LondonBreakUserBot(Tracy):
 
         # Allowed calc window 02:00 -> 03:00 only
         self.calc_start_hour = 2
-        self.calc_end_hour = 5  # exclusive
+        self.calc_end_hour = 3 # exclusive
 
         # Where to send notifications (you can set this per bot)
         # Examples: "discord" or "email"
@@ -116,15 +120,16 @@ class LondonBreakUserBot(Tracy):
         if not ch:
             raise ValueError("Notification channel is missing (config.notify.channel)")
         self.notify_channel = str(ch).strip().lower()
+        self.notify_channels = [x.strip().lower() for x in self.notify_channel.split(",") if x.strip()]
 
         # -----------------------------
         # Magic numbers (4 legs)
         # -----------------------------
         base_magic = int(getattr(self, "magic", 0) or 0)
-        self.magic_break_tp = base_magic + 0
-        self.magic_break_runner = base_magic + 1
-        self.magic_rev_tp = base_magic + 2
-        self.magic_rev_runner = base_magic + 3
+        self.magic_break_tp = self.magic_for(0)
+        self.magic_break_runner = self.magic_for(1)
+        self.magic_rev_tp = self.magic_for(2)
+        self.magic_rev_runner = self.magic_for(3)
 
         # -----------------------------
         # Daily state
@@ -143,6 +148,7 @@ class LondonBreakUserBot(Tracy):
 
         # If we miss calc window for a day, we lock the day
         self.cant_trade_day_key: Optional[str] = None
+        self._state_recovered_day_key: Optional[str] = None
 
         # -----------------------------
         # Print-once flags (LOG)
@@ -169,8 +175,12 @@ class LondonBreakUserBot(Tracy):
 
         self.logger.info(
             f"[{self.__class__.__name__}] init symbol={self.symbol} base_magic={base_magic} "
-            f"box=22->02 UTC calc_window=02->03 channel={self.notify_channel}"
+            f"leg_magics={self.owned_magics()} "
+            f"box=22->02 UTC calc_window=02->03 channels={self.notify_channels}"
         )
+
+    def owned_magic_slots(self) -> List[int]:
+        return [0, 1, 2, 3]
 
     # ==========================================================
     # TIME HELPERS
@@ -191,7 +201,12 @@ class LondonBreakUserBot(Tracy):
     # ==========================================================
     # NOTIFY (direct, no wrapper logic)
     # ==========================================================
-    def _send(self, message: str, meta: Optional[Dict[str, Any]] = None) -> None:
+    def _send(
+        self,
+        message: str,
+        meta: Optional[Dict[str, Any]] = None,
+        subject: Optional[str] = None,
+    ) -> None:
         """
         Direct send using NotificationHub passed as self.notifier.
         No wrappers / no "smart routing". Caller controls flags.
@@ -199,7 +214,13 @@ class LondonBreakUserBot(Tracy):
         try:
             if getattr(self, "notifier", None) is None:
                 return
-            self.notifier.send(message, channel=self.notify_channel, meta=(meta or {}))
+            if subject is None:
+                # Email subjects come from the event message unless the caller supplies a tighter one.
+                subject = str(message).splitlines()[0][:120]
+            for channel in self.notify_channels:
+                result = self.notifier.send(message, channel=channel, meta=(meta or {}), subject=subject)
+                if isinstance(result, dict) and not result.get("ok"):
+                    self.logger.warning(f"[{self.symbol}] notification failed channel={channel}: {result}")
         except Exception as e:
             try:
                 self.logger.error(f"[{self.symbol}] notifier send failed: {e}")
@@ -213,6 +234,7 @@ class LondonBreakUserBot(Tracy):
             return
         self._send(
             f"🤖 {self.bot_name} started",
+            subject=f"{self.bot_name} started",
             meta={
                 "bot": self.bot_name,
                 "market": self.market,
@@ -220,7 +242,7 @@ class LondonBreakUserBot(Tracy):
                 "timeframe": self.timeframe,
                 "volume": self.volume,
                 "deviation": self.deviation,
-                "notify_channel": self.notify_channel,
+                "notify_channels": self.notify_channels,
                 "calc_window_utc": "02:00-03:00",
                 "box_window_utc": "22:00-02:00",
                 "magic_break_tp": self.magic_break_tp,
@@ -245,6 +267,63 @@ class LondonBreakUserBot(Tracy):
         bid = float(t["bid"])
         ask = float(t["ask"])
         return {"bid": bid, "ask": ask, "spread": ask - bid}
+
+    def _symbol_point(self) -> Optional[float]:
+        """
+        MT5 point size for converting raw spread into broker points.
+        """
+        try:
+            info = self.mt5.symbol_info(self.symbol)
+        except Exception as e:
+            self.logger.warning(f"[{self.symbol}] spread check skipped: symbol_info failed: {e}")
+            return None
+
+        point = getattr(info, "point", None) if info is not None else None
+        try:
+            point = float(point)
+        except (TypeError, ValueError):
+            point = 0.0
+
+        if point <= 0:
+            self.logger.warning(f"[{self.symbol}] spread check skipped: invalid symbol point={point}")
+            return None
+
+        return point
+
+    def _spread_points(self, tick: Dict[str, float]) -> Optional[float]:
+        point = self._symbol_point()
+        if point is None:
+            return None
+        return float(tick["spread"]) / float(point)
+
+    def _spread_ok(self, tick: Dict[str, float], *, context: str) -> bool:
+        """
+        Block entries only when max_spread_points > 0 and the live spread is wider.
+        """
+        if self.max_spread_points <= 0:
+            return True
+
+        spread_points = self._spread_points(tick)
+        if spread_points is None:
+            return False
+
+        self.logger.info(
+            f"[{self.symbol}] {context} spread_points={spread_points:.1f} "
+            f"max_spread_points={self.max_spread_points:.1f}"
+        )
+
+        if spread_points <= self.max_spread_points:
+            return True
+
+        now_ts = time.time()
+        if now_ts - self._last_spread_block_log >= 60:
+            self.logger.warning(
+                f"[{self.symbol}] {context} blocked by spread: "
+                f"spread_points={spread_points:.1f} max_spread_points={self.max_spread_points:.1f}"
+            )
+            self._last_spread_block_log = now_ts
+
+        return False
 
     def _last_closed_close(self) -> Optional[float]:
         """
@@ -333,6 +412,7 @@ class LondonBreakUserBot(Tracy):
                 self._send(
                     f"🕒 {self.symbol}: waiting to calculate London box (02:00-03:00 UTC)",
                     meta={"symbol": self.symbol, "bot": self.bot_name, "day": k},
+                    subject=f"{self.symbol} waiting for London box",
                 )
                 self.ntf_wait_box = True
             return
@@ -365,6 +445,7 @@ class LondonBreakUserBot(Tracy):
                         "day": k,
                         "next_window_utc": next_calc.strftime("%Y-%m-%d %H:%M:%S"),
                     },
+                    subject=f"{self.symbol} trading skipped today",
                 )
                 self.ntf_cant_trade = True
             return
@@ -400,6 +481,7 @@ class LondonBreakUserBot(Tracy):
             self._send(
                 f"✅ {self.symbol}: box ready (H={body_high:.5f} L={body_low:.5f} S={size:.5f}) day={k}",
                 meta={"symbol": self.symbol, "bot": self.bot_name, "day": k},
+                subject=f"{self.symbol} London box ready",
             )
             self.ntf_box_done = True
 
@@ -408,12 +490,30 @@ class LondonBreakUserBot(Tracy):
     # ==========================================================
     def _comment(self, *, tag: str, leg: str) -> str:
         """
-        Trade identifier in comment (you requested this).
-        Example:
-          LB|DAY=2026-02-05|TAG=BREAK|LEG=TP|SYM=GBPUSDm|BOT=LondonBreakUserBot
+        Broker-safe trade identifier.
+        Keep this compact because several MT5 servers reject long comments.
         """
-        d = self.day_key or "na"
-        return f"LB|DAY={d}|TAG={tag}|LEG={leg}|SYM={self.symbol}|BOT={self.bot_name}"
+        d = str(self.day_key or "na").replace("-", "")[:8]
+        tag_raw = str(tag or "T").upper()
+        tag_s = "B" if tag_raw.startswith("BREAK") else "R" if tag_raw.startswith("REV") else tag_raw[:1]
+        leg_raw = str(leg or "L").upper()
+        leg_s = "R" if leg_raw.startswith("RUN") else "T" if leg_raw.startswith("TP") else leg_raw[:1]
+        symbol_s = "".join(ch for ch in str(self.symbol).upper() if ch.isalnum())[:4]
+        return f"LB{d}{tag_s}{leg_s}{symbol_s}"[:20]
+
+    def _comment_matches_day(self, comment: str) -> bool:
+        if not self.day_key:
+            return False
+
+        raw = str(comment or "")
+        day_dash = str(self.day_key)
+        day_compact = day_dash.replace("-", "")
+        compact = "".join(ch for ch in raw.upper() if ch.isalnum())
+        return (
+            f"LB|DAY={day_dash}|" in raw
+            or f"LB_{day_compact}_" in raw
+            or compact.startswith(f"LB{day_compact}")
+        )
 
     def _open_position(
         self,
@@ -438,6 +538,7 @@ class LondonBreakUserBot(Tracy):
             symbol=self.symbol,
             side01=int(side01),
             volume=float(self.volume),
+            mt5_lock=self._mt5_lock,
             deviation=int(self.deviation),
             magic=int(magic),
             comment=str(comment),
@@ -509,6 +610,7 @@ class LondonBreakUserBot(Tracy):
                 symbol=self.symbol,
                 side01=0,     # placeholder
                 volume=0.0,   # placeholder
+                mt5_lock=self._mt5_lock,
             )
             p.ticket = t
 
@@ -517,6 +619,124 @@ class LondonBreakUserBot(Tracy):
                 return True
 
         return False
+
+    def _recover_open_trade_state(self) -> bool:
+        """
+        Rebuild memory-only trade state from live MT5 positions after restart.
+        This only recovers positions still open in MT5.
+        """
+        try:
+            positions = self.mt5.positions_get(symbol=self.symbol)
+        except TypeError:
+            positions = self.mt5.positions_get()
+        except Exception as e:
+            self.logger.warning(f"[{self.symbol}] state recovery skipped: positions_get failed: {e}")
+            return False
+
+        if not positions:
+            return True
+
+        break_magics = {int(self.magic_break_tp), int(self.magic_break_runner)}
+        rev_magics = {int(self.magic_rev_tp), int(self.magic_rev_runner)}
+
+        recovered_break = 0
+        recovered_rev = 0
+
+        for p in positions:
+            d = p._asdict() if hasattr(p, "_asdict") else {}
+
+            try:
+                sym = str(d.get("symbol", "") or "").strip()
+                magic = int(d.get("magic", 0) or 0)
+                ticket = int(d.get("ticket", 0) or 0)
+                side01 = int(d.get("type", 0) or 0)
+            except Exception:
+                continue
+
+            if sym != str(self.symbol).strip() or ticket <= 0:
+                continue
+
+            if magic in break_magics:
+                if ticket not in self.break_tickets:
+                    self.break_tickets.append(ticket)
+                    recovered_break += 1
+                self.break_executed = True
+                if self.break_side01 is None:
+                    self.break_side01 = side01
+
+            elif magic in rev_magics:
+                if ticket not in self.rev_tickets:
+                    self.rev_tickets.append(ticket)
+                    recovered_rev += 1
+                self.rev_executed = True
+
+        if recovered_break or recovered_rev:
+            self.logger.info(
+                f"[{self.symbol}] recovered open trade state "
+                f"(break={recovered_break}, reversal={recovered_rev})"
+            )
+        return True
+
+    def _recover_closed_trade_state_from_db(self) -> bool:
+        """
+        Rebuild same-day completed state from DB rows after restart.
+        This only works for rows with structured LondonBreak comments.
+        """
+        if not self.day_key:
+            return False
+
+        try:
+            rows = []
+            for magic in self.owned_magics():
+                rows.extend(
+                    self.db.fetch_positions(
+                        limit=100,
+                        symbol=self.symbol,
+                        magic=int(magic),
+                        status="closed",
+                    ) or []
+                )
+        except Exception as e:
+            self.logger.warning(f"[{self.symbol}] closed-state recovery skipped: {e}")
+            return False
+
+        break_seen = False
+        rev_seen = False
+
+        for row in rows:
+            comment = str(row.get("comment") or "")
+            if not self._comment_matches_day(comment):
+                continue
+
+            try:
+                magic = int(row.get("magic", 0) or 0)
+            except Exception:
+                continue
+
+            if magic in (int(self.magic_break_tp), int(self.magic_break_runner)):
+                break_seen = True
+                if self.break_side01 is None:
+                    try:
+                        self.break_side01 = int(row.get("type", 0) or 0)
+                    except Exception:
+                        pass
+
+            elif magic in (int(self.magic_rev_tp), int(self.magic_rev_runner)):
+                rev_seen = True
+
+        if break_seen and not self.break_executed:
+            self.break_executed = True
+            self.rev_missed_today = True
+            self.logger.info(
+                f"[{self.symbol}] recovered closed breakout for {self.day_key}; "
+                f"reversal marked missed"
+            )
+
+        if rev_seen and not self.rev_executed:
+            self.rev_executed = True
+            self.logger.info(f"[{self.symbol}] recovered closed reversal for {self.day_key}")
+
+        return True
 
     # ==========================================================
     # REVERSAL TRIGGER (YOUR RULE)
@@ -597,6 +817,7 @@ class LondonBreakUserBot(Tracy):
                 symbol=self.symbol,
                 side01=0,
                 volume=0.0,
+                mt5_lock=self._mt5_lock,
             )
             p.ticket = int(ticket)
 
@@ -673,6 +894,12 @@ class LondonBreakUserBot(Tracy):
         if self.cant_trade_day_key == self.day_key:
             return
 
+        if self._state_recovered_day_key != self.day_key:
+            open_recovered = self._recover_open_trade_state()
+            closed_recovered = self._recover_closed_trade_state_from_db()
+            if open_recovered and closed_recovered:
+                self._state_recovered_day_key = self.day_key
+
         # ✅ Always trail runners (runs every cycle, but only moves SL when rule is met)
         self._trail_runners(now)
 
@@ -686,6 +913,7 @@ class LondonBreakUserBot(Tracy):
                 self._send(
                     f"📦 {self.symbol}: box ready → waiting for breakout",
                     meta={"symbol": self.symbol, "bot": self.bot_name, "day": self.day_key},
+                    subject=f"{self.symbol} waiting for breakout",
                 )
                 self.ntf_wait_break = True
 
@@ -702,6 +930,8 @@ class LondonBreakUserBot(Tracy):
             # BUY uses ASK, SELL uses BID
             tick = self._tick()
             if tick is None:
+                return
+            if not self._spread_ok(tick, context="breakout entry"):
                 return
 
             c_price = tick["ask"] if side01 == 0 else tick["bid"]
@@ -724,6 +954,7 @@ class LondonBreakUserBot(Tracy):
                         "magic_break_tp": self.magic_break_tp,
                         "magic_break_runner": self.magic_break_runner,
                     },
+                    subject=f"{self.symbol} breakout {'BUY' if side01 == 0 else 'SELL'}",
                 )
                 self.ntf_breakout = True
 
@@ -733,7 +964,7 @@ class LondonBreakUserBot(Tracy):
                 magic=self.magic_break_tp,
                 sl=sl,
                 tp=tp,
-                comment="TRACY",
+                comment=self._comment(tag="BREAK", leg="TP"),
             )
             if t1 is not None:
                 self.break_tickets.append(int(t1))
@@ -744,12 +975,17 @@ class LondonBreakUserBot(Tracy):
                 magic=self.magic_break_runner,
                 sl=sl,
                 tp=None,
-                comment="TRACY",
+                comment=self._comment(tag="BREAK", leg="RUNNER"),
             )
             if t2 is not None:
                 self.break_tickets.append(int(t2))
 
-            self.break_executed = True
+            if self.break_tickets:
+                self.break_executed = True
+            else:
+                self.logger.warning(
+                    f"[{self.symbol}] breakout order attempt failed: no legs opened; will retry"
+                )
             return
 
         # 3) Reversal stage
@@ -762,6 +998,7 @@ class LondonBreakUserBot(Tracy):
                 self._send(
                     f"🔁 {self.symbol}: waiting for reversal trigger (close < 50% box) — only if break trades still open",
                     meta={"symbol": self.symbol, "bot": self.bot_name, "day": self.day_key},
+                    subject=f"{self.symbol} waiting for reversal",
                 )
                 self.ntf_wait_rev = True
 
@@ -777,6 +1014,7 @@ class LondonBreakUserBot(Tracy):
                     self._send(
                         f"⚠️ {self.symbol}: missed reversal today (breakout trades already closed)",
                         meta={"symbol": self.symbol, "bot": self.bot_name, "day": self.day_key},
+                        subject=f"{self.symbol} reversal missed",
                     )
                     self.ntf_missed_rev = True
 
@@ -792,6 +1030,8 @@ class LondonBreakUserBot(Tracy):
 
             tick = self._tick()
             if tick is None:
+                return
+            if not self._spread_ok(tick, context="reversal entry"):
                 return
 
             c_price = tick["ask"]
@@ -813,6 +1053,7 @@ class LondonBreakUserBot(Tracy):
                         "magic_rev_tp": self.magic_rev_tp,
                         "magic_rev_runner": self.magic_rev_runner,
                     },
+                    subject=f"{self.symbol} reversal triggered",
                 )
                 self.ntf_rev_trigger = True
 
@@ -821,7 +1062,7 @@ class LondonBreakUserBot(Tracy):
                 magic=self.magic_rev_tp,
                 sl=sl,
                 tp=tp,
-                comment="TRACY",
+                comment=self._comment(tag="REV", leg="TP"),
             )
             if r1 is not None:
                 self.rev_tickets.append(int(r1))
@@ -831,12 +1072,17 @@ class LondonBreakUserBot(Tracy):
                 magic=self.magic_rev_runner,
                 sl=sl,
                 tp=None,
-                comment="TRACY",
+                comment=self._comment(tag="REV", leg="RUNNER"),
             )
             if r2 is not None:
                 self.rev_tickets.append(int(r2))
 
-            self.rev_executed = True
+            if self.rev_tickets:
+                self.rev_executed = True
+            else:
+                self.logger.warning(
+                    f"[{self.symbol}] reversal order attempt failed: no legs opened; will retry"
+                )
             return
 
         # 4) Done for now

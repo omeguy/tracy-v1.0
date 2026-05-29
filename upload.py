@@ -16,13 +16,14 @@ MODE = "upload"  # "upload" or "update"
 
 STRATEGY_NAME = "LondonBreakUserBot"  # strategies.name
 CLASS_NAME    = "LondonBreakUserBot"  # strategies.class_name (IMPORTANT!)
+STRATEGY_MAP_NAME = "LondonBreakUserBot"  # strategy key used in BOT_NODE_MAP
 FILE_PATH     = r"C:\Users\tegao\Desktop\Tracy_v1.0\tracy\bots\londonBreakUserBot.py"
 
 APPROVED = True  # True/False
 
 # ---- DB connection (your docker mapping is 3307 -> 3306)
 DB_HOST = "127.0.0.1"
-DB_PORT = 3306
+DB_PORT = 3308
 DB_USER = "root"
 DB_PASS = "root"
 DB_NAME = "bot_registry"
@@ -84,6 +85,7 @@ def ensure_table_exists(cursor) -> None:
             id INT AUTO_INCREMENT PRIMARY KEY,
             name VARCHAR(255) UNIQUE,
             class_name VARCHAR(255) NOT NULL,
+            strategy_map_name VARCHAR(255),
             python_code LONGTEXT,
             approved BOOLEAN DEFAULT FALSE,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -157,6 +159,7 @@ def main():
                 """
                 UPDATE strategies
                 SET class_name=%s,
+                    strategy_map_name=%s,
                     python_code=%s,
                     approved=%s,
                     updated_at=%s,
@@ -165,6 +168,7 @@ def main():
                 """,
                 (
                     CLASS_NAME,          # ✅ always written
+                    STRATEGY_MAP_NAME,
                     python_code,         # ✅ always written
                     approved_int,
                     now,
@@ -175,7 +179,7 @@ def main():
             conn.commit()
             print(
                 f"[UPDATE OK] '{STRATEGY_NAME}' updated in {DB_NAME}.strategies "
-                f"(class_name='{CLASS_NAME}', approved={bool(APPROVED)})"
+                f"(class_name='{CLASS_NAME}', strategy_map_name='{STRATEGY_MAP_NAME}', approved={bool(APPROVED)})"
             )
             return
 
@@ -184,10 +188,11 @@ def main():
         # -------------------------
         cursor.execute(
             """
-            INSERT INTO strategies (name, class_name, python_code, approved, created_at, updated_at, approved_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO strategies (name, class_name, strategy_map_name, python_code, approved, created_at, updated_at, approved_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 class_name = VALUES(class_name),
+                strategy_map_name = VALUES(strategy_map_name),
                 python_code = VALUES(python_code),
                 approved = VALUES(approved),
                 updated_at = VALUES(updated_at),
@@ -196,6 +201,7 @@ def main():
             (
                 STRATEGY_NAME,
                 CLASS_NAME,      # ✅ always written
+                STRATEGY_MAP_NAME,
                 python_code,
                 approved_int,
                 now,
@@ -206,7 +212,7 @@ def main():
         conn.commit()
         print(
             f"[UPLOAD OK] '{STRATEGY_NAME}' saved into {DB_NAME}.strategies "
-            f"(class_name='{CLASS_NAME}', approved={bool(APPROVED)})"
+            f"(class_name='{CLASS_NAME}', strategy_map_name='{STRATEGY_MAP_NAME}', approved={bool(APPROVED)})"
         )
 
     finally:

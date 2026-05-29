@@ -33,30 +33,33 @@ class BotNode:
       - Best-effort cleanup on crash
       - Raises BotCriticalError for the engine to catch
       - Supports loop_interval override
-      - ✅ Redis cache is compulsory (cache injected by engine)
-      - ✅ Optional per-bot redis heartbeat + tick counter
-      - ✅ Position monitoring + Redis index reconciliation (DB-backed)
-      - ✅ ONE System stop strategy:
+      - Redis cache is compulsory (cache injected by engine)
+      - Optional per-bot redis heartbeat + tick counter
+      - Position monitoring + Redis index reconciliation (DB-backed)
+      - One system stop strategy:
             - stop loop (self.stop)
             - cancel all bot-owned pending orders (symbol + magic)
             - close all bot-owned positions (symbol + magic)
             - let child do cleanup (stop_strategy)
     """
 
-    def __init__(self, *, mt5, config, magic: Optional[int] = None, notifier, db, logger, market, symbol, cache):
+    def __init__(self, *, mt5, config, magic: Optional[int] = None, notifier, db, logger, market, symbol, cache, bot_params: Optional[Dict[str, Any]] = None):
         self.mt5 = mt5
         self.config = config
         self.notifier = notifier
         self.db = db
         self.logger = logger
-        self.cache = cache  # ✅ compulsory dependency
+        # Dynamic strategy parameters from BOT_PARAMS_JSON.
+        # Individual strategy classes can read any agreed key from self.bot_params.
+        self.bot_params = dict(bot_params or {})
+        self.cache = cache  # Compulsory dependency.
 
         self.market = str(market).lower().strip()
         self.symbol = str(symbol).strip()
         self.bot_name = str(config.app.bot_name).lower()
 
-        self.magic = int(magic) if magic is not None else int(config.trading.magic)
-        self.deviation = int(getattr(self.config.trading, "deviation", 10) or 10)
+        self.magic = int(magic) if magic is not None else int(self.bot_params.get("magic", 0) or 0)
+        self.deviation = int(self.bot_params.get("deviation", 10) or 10)
 
         self.loop_interval = 1
         self.running = True
@@ -68,7 +71,7 @@ class BotNode:
         self._system_stop_done = False
         self._system_stop_reason: Optional[str] = None
 
-        # ✅ cache the OrderService we use (prevents re-creating locks in stop paths)
+        # Cache the OrderService we use to avoid recreating locks in stop paths.
         self._orders_svc: Optional[OrderService] = None
 
         self._last_redis_hb = 0.0
@@ -83,11 +86,11 @@ class BotNode:
         self._pos_limit = 5000
         self._pos_history_lookback_hours = 2
 
-        # ✅ RUN MODE + WARMUP (default: 1 cycle warmup then trade)
+        # Run mode and warmup state. Default is one warmup cycle before trading.
         self.mode: BotRunMode = BotRunMode.WARMUP
         self._warmup_cycles_left: int = 1  # "wait one cycle and trade"
 
-        # ✅ SLEEP behavior
+        # Sleep behavior.
         self._sleep_interval_sec: int = 30
 
         self.logger.info(
@@ -119,7 +122,7 @@ class BotNode:
         pass
 
     # ------------------------------------------------------------------
-    # ✅ tiny helper: normalize enums/strings into "trading", "sleep", etc.
+    # Normalize enums/strings into "trading", "sleep", etc.
     # ------------------------------------------------------------------
     def _norm(self, x) -> str:
         if x is None:
@@ -183,6 +186,53 @@ class BotNode:
             self._exit_reason = reason
         self.stop(reason=reason or "soft_stop")
 
+    def reset_runtime_state(self) -> None:
+        """
+        Reset loop-only state before this bot object is restarted in the same process.
+        Config, market, symbol, magic, DB, cache, notifier, and MT5 references stay unchanged.
+        """
+        self.running = True
+        self._crashed = False
+        self._exit_reason = None
+        self._stop_started = False
+        self._system_stop_done = False
+        self._system_stop_reason = None
+        self.mode = BotRunMode.WARMUP
+        self._warmup_cycles_left = 1
+
+    def magic_for(self, slot: int = 0) -> int:
+        """
+        Derive a strategy-owned magic from this bot's engine-assigned magic.
+
+        The engine/orchestrator assigns one base magic per bot. Strategies use
+        slots for their internal legs so different bots never overlap:
+          base=361, slot=0 -> 36100
+          base=361, slot=1 -> 36101
+          base=362, slot=0 -> 36200
+        """
+        base = int(self.magic)
+        slot = int(slot)
+        if base <= 0:
+            raise ValueError("bot magic must be greater than 0")
+        if slot < 0 or slot > 99:
+            raise ValueError("magic slot must be between 0 and 99")
+        return (base * 100) + slot
+
+    def owned_magic_slots(self) -> List[int]:
+        """
+        Magic slots this bot owns.
+        Single-leg strategies can use the default slot 0.
+        Multi-leg strategies should override this and return their slot list.
+        """
+        return [0]
+
+    def owned_magics(self) -> List[int]:
+        """
+        Magic numbers this bot owns for cleanup.
+        Prefer overriding owned_magic_slots() instead of duplicating magic math.
+        """
+        return [self.magic_for(slot) for slot in self.owned_magic_slots()]
+
     # ------------------------------------------------------------------
     # NODE ENGINE -> BOT MODE SYNC
     # ------------------------------------------------------------------
@@ -199,7 +249,7 @@ class BotNode:
         if mode is None:
             return
 
-        # ✅ FIX: normalize enum/string forms
+        # Normalize enum/string forms before applying policy decisions.
         mode_str = self._norm(mode)
 
         if mode_str == "panic":
@@ -313,7 +363,15 @@ class BotNode:
             self._last_pos_monitor = now
 
     def rebuild_open_positions_index(self):
-        db_tickets = set(self.db.fetch_open_tickets(limit=int(self._pos_limit), symbol=self.symbol) or [])
+        # Keep the Redis open-ticket set scoped to this bot's owned magics.
+        # Multiple bots may trade the same symbol, so symbol-only DB reads are not enough.
+        db_tickets = set(
+            self.db.fetch_open_tickets(
+                limit=int(self._pos_limit),
+                symbol=self.symbol,
+                magics=self.owned_magics(),
+            ) or []
+        )
         rd_tickets = set(self.cache.get_open_tickets(symbol=self._pos_open_symbol, limit=int(self._pos_limit)) or [])
 
         missing = db_tickets - rd_tickets
@@ -334,7 +392,11 @@ class BotNode:
     def position_monitor(self):
         tickets = self.cache.get_open_tickets(symbol=self._pos_open_symbol, limit=int(self._pos_limit)) or []
         if not tickets:
-            tickets = self.db.fetch_open_tickets(limit=int(self._pos_limit), symbol=self.symbol) or []
+            tickets = self.db.fetch_open_tickets(
+                limit=int(self._pos_limit),
+                symbol=self.symbol,
+                magics=self.owned_magics(),
+            ) or []
 
         if not tickets:
             return
@@ -348,6 +410,7 @@ class BotNode:
                 bot_name=self.bot_name,
                 market=self.market,
                 history_lookback_hours=int(self._pos_history_lookback_hours),
+                mt5_lock=getattr(self.mt5, "mt5_lock", None) or getattr(self.mt5, "_lock", None),
             )
 
     # ------------------------------------------------------------------
@@ -363,7 +426,13 @@ class BotNode:
                 self._orders_svc = svc
                 return svc
 
-        self._orders_svc = OrderService(logger=self.logger)
+        # Use MT5Service's lock when available so order operations cannot race
+        # against engine-level connect/disconnect calls.
+        shared_lock = getattr(self.mt5, "mt5_lock", None) or getattr(self.mt5, "_lock", None)
+        if shared_lock is not None:
+            self._orders_svc = OrderService(logger=self.logger, lock=shared_lock)
+        else:
+            self._orders_svc = OrderService(logger=self.logger)
         return self._orders_svc
 
     def _fetch_mt5_positions(self):
@@ -393,12 +462,13 @@ class BotNode:
     # (cancel pending, close positions, system_stop, run loop, etc.)
 
     def _cancel_owned_pending_orders(self) -> dict:
-        if int(self.magic) == 0:
+        owned_magics = [int(m) for m in self.owned_magics() if int(m) != 0]
+        if not owned_magics:
             self.logger.warning(
-                f"[{self.__class__.__name__}] system_stop: magic=0 (refusing pending-order cancel). "
-                f"Set TRADING MAGIC in env/config."
+                f"[{self.__class__.__name__}] system_stop: no owned magics "
+                f"(refusing pending-order cancel). Set BOT_PARAMS_JSON magic."
             )
-            return {"ok": False, "error": "magic_is_zero", "canceled": 0, "failed": 0, "results": []}
+            return {"ok": False, "error": "no_owned_magics", "canceled": 0, "failed": 0, "results": []}
 
         orders = self._get_orders_service()
 
@@ -437,19 +507,32 @@ class BotNode:
         self._emit_event(
             "CANCEL_PENDING_ATTEMPT",
             reason="system_stop",
-            payload={"symbol": self.symbol, "magic": int(self.magic), "bot": self.bot_name},
+            payload={"symbol": self.symbol, "magics": owned_magics, "bot": self.bot_name},
         )
 
         try:
-            out = cancel_fn(
-                symbol=self.symbol,
-                magic=int(self.magic),
-                comment=f"{self.bot_name}_SYS_CANCEL",
-            )
+            combined_results = []
+            canceled = 0
+            failed = 0
+
+            for magic in owned_magics:
+                out_one = cancel_fn(
+                    symbol=self.symbol,
+                    magic=int(magic),
+                    comment=f"{self.bot_name}_SYS_CANCEL",
+                )
+                combined_results.extend(out_one.get("results") or [])
+                canceled += int(out_one.get("canceled") or 0)
+                failed += int(out_one.get("failed") or 0)
+
+            out = {
+                "ok": failed == 0,
+                "canceled": canceled,
+                "failed": failed,
+                "results": combined_results,
+            }
 
             results = out.get("results") or []
-            canceled = int(out.get("canceled") or 0)
-            failed = int(out.get("failed") or 0)
 
             now_ts = int(time.time())
 
@@ -526,12 +609,13 @@ class BotNode:
             return {"ok": False, "error": f"exception:{e}", "canceled": 0, "failed": 0, "results": []}
 
     def _close_owned_positions_with_position_tool(self) -> dict:
-        if int(self.magic) == 0:
+        owned_magics = {int(m) for m in self.owned_magics() if int(m) != 0}
+        if not owned_magics:
             self.logger.warning(
-                f"[{self.__class__.__name__}] system_stop: magic=0 (refusing mass-close). "
-                f"Set TRADING MAGIC in env/config."
+                f"[{self.__class__.__name__}] system_stop: no owned magics "
+                f"(refusing mass-close). Set BOT_PARAMS_JSON magic."
             )
-            return {"ok": False, "error": "magic_is_zero"}
+            return {"ok": False, "error": "no_owned_magics"}
 
         positions = self._fetch_mt5_positions()
         if positions is None:
@@ -548,18 +632,21 @@ class BotNode:
             try:
                 sym = str(d.get("symbol", "") or "").upper()
                 mg = int(d.get("magic", 0) or 0)
-                if sym == self.symbol and mg == int(self.magic):
+                if sym == self.symbol and mg in owned_magics:
                     owned.append(d)
             except Exception:
                 continue
 
         if not owned:
-            self.logger.info(f"[{self.__class__.__name__}] system_stop: no owned positions (symbol={self.symbol}, magic={self.magic})")
+            self.logger.info(
+                f"[{self.__class__.__name__}] system_stop: no owned positions "
+                f"(symbol={self.symbol}, magics={sorted(owned_magics)})"
+            )
             return {"ok": True, "closed": 0, "failed": 0}
 
         self.logger.warning(
             f"[{self.__class__.__name__}] system_stop: closing {len(owned)} owned position(s) "
-            f"(symbol={self.symbol}, magic={self.magic})"
+            f"(symbol={self.symbol}, magics={sorted(owned_magics)})"
         )
 
         orders = self._get_orders_service()
@@ -572,6 +659,7 @@ class BotNode:
             ticket = int(d.get("ticket", 0) or 0)
             vol = float(d.get("volume", 0.0) or 0.0)
             side01 = int(d.get("type", 0) or 0)
+            pos_magic = int(d.get("magic", self.magic) or self.magic)
 
             if not ticket or vol <= 0:
                 failed += 1
@@ -589,8 +677,9 @@ class BotNode:
                     symbol=self.symbol,
                     side01=side01,
                     volume=vol,
+                    mt5_lock=getattr(self.mt5, "mt5_lock", None) or getattr(self.mt5, "_lock", None),
                     deviation=int(self.deviation),
-                    magic=int(self.magic),
+                    magic=int(pos_magic),
                     comment=f"{self.bot_name}_SYS_STOP",
                 )
                 pos.ticket = ticket
@@ -738,7 +827,7 @@ class BotNode:
                     self.system_stop(reason=f"position_maintenance_failure:{pe}")
                     raise BotCriticalError(f"Position maintenance failure: {pe}")
 
-                # ✅ Friday pre-close cleanup (once/day): cancel pending orders only
+                # Friday pre-close cleanup (once/day): cancel pending orders only.
                 try:
                     # permission switch (default False if bot didn't define it)
                     if bool(getattr(self, "enable_friday_preclose", False)):
@@ -747,7 +836,7 @@ class BotNode:
                         if node and node.should_run_friday_preclose_once(threshold_minutes=16):
                             self.logger.warning(
                                 f"[{self.__class__.__name__}] Friday pre-close trigger: cancel pending orders "
-                                f"(symbol={self.symbol}, magic={int(self.magic)})"
+                                f"(symbol={self.symbol}, owned_magics={self.owned_magics()})"
                             )
 
                             out = self._cancel_owned_pending_orders()

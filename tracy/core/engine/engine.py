@@ -69,10 +69,10 @@ class TradeEngine:
     _markets_with_bots: Set[str] = field(default_factory=set, init=False, repr=False)
     _market_poll_seconds: int = field(default=30, init=False, repr=False)
 
-    # ✅ registry/magic allocation cache
+    # Registry/magic allocation cache.
     _magic_map_by_identity: Dict[str, int] = field(default_factory=dict, init=False, repr=False)
 
-    # ✅ Redis command + status
+    # Redis command and status keys.
     _cmd_thread_name: str = field(default="EngineCommandListener", init=False)
     _status_key_name: str = field(default="engine:status", init=False)
     _cmd_key_name: str = field(default="engine:cmd", init=False)
@@ -90,7 +90,7 @@ class TradeEngine:
         self.dbm.ensure_tables()
         self.dbm.create_manager_row(self.manager_key)
 
-        # ✅ BOT REGISTRY SYNC + MAGIC ALLOCATION (DB wins)
+        # Bot registry sync and magic allocation. DB wins on restart.
         self._sync_registry_and_allocate_magics()
 
         # Redis compulsory
@@ -100,11 +100,15 @@ class TradeEngine:
         # Notifier optional
         try:
             self.notifier = NotificationHub.from_config(self.config.notify, self.logger)
-        except Exception:
+        except Exception as e:
+            self.logger.error(f"[Engine] NotificationHub init failed; notifications disabled: {e}")
+            self.logger.debug(traceback.format_exc())
             self.notifier = None
 
         # Load bots (now includes magic-based keys)
         self._load_bots()
+        if not self.bots:
+            raise RuntimeError("[Engine] No bots loaded successfully from BOT_NODE_MAP.")
 
         # Markets-with-bots
         self._markets_with_bots = set()
@@ -127,11 +131,11 @@ class TradeEngine:
                 symbol=symbol,
                 logger=self.logger,
                 policy=self._build_policy_engine(),
-                cache=self.cache,  # ✅ so NodeEngine can store "done today" in Redis
+                cache=self.cache,  # Lets NodeEngine store daily markers in Redis.
             )
             self.controller.register_node(node)
 
-            # ✅ attach node engine to bot so the bot loop can consult it
+            # Attach node engine to bot so the bot loop can consult it.
             try:
                 setattr(bot, "node_engine", node)
             except Exception:
@@ -141,7 +145,7 @@ class TradeEngine:
         self._register_heartbeat()
         self._register_market_monitor()
 
-        # ✅ Command listener thread (Redis)
+        # Command listener thread (Redis).
         self._register_command_listener()
 
         # publish initial status
@@ -161,9 +165,10 @@ class TradeEngine:
     # REGISTRY + MAGIC
     # ----------------------------
     def _sync_registry_and_allocate_magics(self) -> None:
-        base_magic = int(getattr(self.config.trading, "magic", 0) or 0)
+        bot_params = getattr(getattr(self.config, "bot_params", None), "values", {}) or {}
+        base_magic = int(bot_params.get("magic", 0) or 0)
         if base_magic <= 0:
-            raise RuntimeError("[Engine] TradingConfig.magic (MAGIC) must be set to a positive integer.")
+            raise RuntimeError("[Engine] BOT_PARAMS_JSON magic must be set to a positive integer.")
 
         items: list[tuple[str, str, str]] = []
         entries = self.config.botmap.entries or []
@@ -209,8 +214,19 @@ class TradeEngine:
                 "market": (getattr(b, "market", "") or "").lower().strip(),
                 "symbol": str(getattr(b, "symbol", "") or "").strip(),
                 "magic": int(getattr(b, "magic", 0) or 0),
+                "owned_magics": (
+                    [int(x) for x in b.owned_magics()]
+                    if callable(getattr(b, "owned_magics", None))
+                    else []
+                ),
                 "mode": str(getattr(b, "mode", "") or ""),
             })
+
+        account = None
+        try:
+            account = self.mt5.account_snapshot()
+        except Exception as e:
+            account = {"ok": False, "error": str(e)}
 
         out = {
             "bot_name": str(getattr(self.config.app, "bot_name", "")),
@@ -222,6 +238,7 @@ class TradeEngine:
             "has_lock": bool(self._engine_lock_token),
             "bots_count": len(self.bots),
             "bots": bots,
+            "account": account,
             "thread_status": [],
             "ts": int(time.time()),
         }
@@ -266,7 +283,7 @@ class TradeEngine:
         except Exception:
             pass
 
-        # ✅ status publish on state changes
+        # Publish status on state changes.
         self._publish_status(force=True)
 
     def _panic_shutdown(self, reason: str, exc: Optional[BaseException] = None) -> None:
@@ -276,7 +293,7 @@ class TradeEngine:
             self._shutdown_in_progress = True
             self._set_state(EngineState.PANICKING)
 
-        self.logger.error(f"[Engine] PANIC: {reason}" + (f" — {exc}" if exc else ""))
+        self.logger.error(f"[Engine] PANIC: {reason}" + (f" - {exc}" if exc else ""))
 
         def _do_stop():
             try:
@@ -344,12 +361,16 @@ class TradeEngine:
 
                 magic = self._magic_map_by_identity.get(ik)
                 if magic is None:
-                    self.logger.error(f"[Engine] No magic allocated for {ik} — skipping bot.")
+                    self.logger.error(f"[Engine] No magic allocated for {ik} - skipping bot.")
                     continue
 
                 key = _bot_key(strategy_name, market, sym_u, magic)
 
                 try:
+                    # BOT_PARAMS_JSON is parsed once into config and passed through unchanged.
+                    # Strategies can read arbitrary keys from self.bot_params without core config edits.
+                    bot_params = dict(getattr(getattr(self.config, "bot_params", None), "values", {}) or {})
+
                     bot = BotClass(
                         mt5=self.mt5,
                         config=self.config,
@@ -360,9 +381,10 @@ class TradeEngine:
                         market=market,
                         symbol=sym_u,
                         cache=self.cache,
+                        bot_params=bot_params,
                     )
 
-                    # ✅ override bot's magic after init (no constructor changes yet)
+                    # Override bot magic after init.
                     try:
                         setattr(bot, "magic", int(magic))
                     except Exception:
@@ -377,7 +399,7 @@ class TradeEngine:
                     self.bots[key] = bot
 
                 except Exception as e:
-                    self.logger.error(f"[Engine] Bot init failed {strategy_name}:{sym_u} — {e}")
+                    self.logger.error(f"[Engine] Bot init failed {strategy_name}:{sym_u} - {e}")
                     self.logger.debug(traceback.format_exc())
 
     # ----------------------------
@@ -419,7 +441,7 @@ class TradeEngine:
                 self._panic_shutdown("Redis heartbeat/lock refresh failed", e)
                 break
 
-            # ✅ keep status fresh
+            # Keep status fresh.
             self._publish_status()
 
             stop_event.wait(redis_interval)
@@ -540,7 +562,7 @@ class TradeEngine:
                 self._panic_shutdown("MarketMonitor crashed", e)
                 break
 
-            # ✅ publish status regularly
+            # Publish status regularly.
             self._publish_status()
 
             stop_event.wait(int(self._market_poll_seconds))
@@ -581,7 +603,7 @@ class TradeEngine:
                 # BRPOP returns (key, value) or None on timeout
                 item = r.brpop(cmd_key, timeout=1)
                 if not item:
-                    # keep status fresh while idle
+                    # Keep status fresh.
                     self._publish_status()
                     continue
 
@@ -736,6 +758,13 @@ class TradeEngine:
 
         # Register bot threads (once)
         for key, bot in self.bots.items():
+            try:
+                reset_fn = getattr(bot, "reset_runtime_state", None)
+                if callable(reset_fn):
+                    reset_fn()
+            except Exception as e:
+                self.logger.warning(f"[Engine] Bot runtime reset failed for {key}: {e}")
+
             self._safe_register(ThreadSpec(
                 name=f"Bot-{key}",
                 target=self._wrap_bot(bot),

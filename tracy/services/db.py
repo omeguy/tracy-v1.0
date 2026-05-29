@@ -58,11 +58,11 @@ class DB:
             )
 
             self.logger.info(
-                f"[DB] Pool initialized — name={self.config.pool_name}, size={self.config.pool_size}"
+                f"[DB] Pool initialized - name={self.config.pool_name}, size={self.config.pool_size}"
             )
 
         except Exception as e:
-            self.logger.error(f"[DB] Pool init FAILED → {e}")
+            self.logger.error(f"[DB] Pool init FAILED -> {e}")
             raise
 
     # ---------------------------------------------------------
@@ -72,7 +72,7 @@ class DB:
         try:
             return self._pool.get_connection()
         except Exception as e:
-            self.logger.error(f"[DB] Connection error → {e}")
+            self.logger.error(f"[DB] Connection error -> {e}")
             raise
 
     # ---------------------------------------------------------

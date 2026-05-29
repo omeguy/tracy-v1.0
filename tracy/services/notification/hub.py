@@ -1,12 +1,5 @@
 # services/notification/hub.py
 
-from typing import Dict, List, Optional
-
-from config.loader import env, env_int, env_list
-from .discordNotifier import DiscordNotifier
-from .emailNotifier import EmailNotifier
-
-
 class NotificationHub:
     """
     Crash-proof notification router.
@@ -26,31 +19,50 @@ class NotificationHub:
         if self.logger:
             self.logger.info(f"[NotificationHub] Registered channel: {key}")
 
-    def send(self, message: str, channel: str = None, meta: dict = None):
+    def send(self, message: str, channel: str = None, meta: dict = None, subject: str = None):
         payload = self._format(message, meta)
 
         if channel:
             key = channel.lower()
+            if "," in key:
+                results = {}
+                for one_channel in [x.strip() for x in key.split(",") if x.strip()]:
+                    results[one_channel] = self.send(message, channel=one_channel, meta=meta, subject=subject)
+                return {"ok": all(bool(v.get("ok")) for v in results.values()), "channels": results}
+
             notifier = self.channel_map.get(key)
 
             if not notifier:
                 self.logger.error(f"[NotificationHub] Unknown channel '{channel}'")
-                return
+                return {"ok": False, "channel": key, "error": "unknown_channel"}
 
             try:
-                notifier.send(payload)
+                if key == "email":
+                    return notifier.send(payload, subject=subject)
+                else:
+                    return notifier.send(payload)
             except Exception as e:
                 self.logger.error(f"[NotificationHub] Failed sending to '{key}': {e}")
-
-            return
+                return {"ok": False, "channel": key, "error": str(e)}
 
         # Broadcast
+        results = {}
+        if not self.channels:
+            return {"ok": False, "error": "no_registered_channels", "channels": results}
+
         for notifier in self.channels:
             try:
-                notifier.send(payload)
+                if notifier.__class__.__name__ == "EmailNotifier":
+                    result = notifier.send(payload, subject=subject)
+                else:
+                    result = notifier.send(payload)
+                results[result.get("channel") or notifier.__class__.__name__] = result
             except Exception as e:
                 name = notifier.__class__.__name__
                 self.logger.error(f"[NotificationHub] Failed via {name}: {e}")
+                results[name] = {"ok": False, "channel": name, "error": str(e)}
+
+        return {"ok": all(bool(v.get("ok")) for v in results.values()), "channels": results}
 
     def _format(self, message, meta):
         if not meta:
@@ -87,7 +99,7 @@ class NotificationHub:
                 password=notify_cfg.email_pass,
                 from_address=notify_cfg.email_from,
                 to_addresses=notify_cfg.email_to,
-                use_tls=True,
+                security=notify_cfg.email_security,
                 logger=logger
             )
             hub.add_channel("email", email_ch)

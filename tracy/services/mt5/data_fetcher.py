@@ -3,8 +3,12 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 import threading
 
-import MetaTrader5 as mt5
 import pandas as pd
+
+try:
+    import MetaTrader5 as mt5
+except Exception:
+    mt5 = None
 
 
 @dataclass(slots=True)
@@ -25,25 +29,52 @@ class DataFetcher:
     # Basics
     # ----------------------------
     def _err(self) -> str:
-        code, msg = mt5.last_error()
-        return f"[{code}] {msg}"
+        if mt5 is None:
+            return "[MT5_MISSING] MetaTrader5 module not available"
+        try:
+            code, msg = mt5.last_error()
+            return f"[{code}] {msg}"
+        except Exception as e:
+            return f"[last_error_exception:{e}]"
+
+    def _ensure_connected(self) -> bool:
+        if mt5 is None:
+            return False
+        try:
+            return mt5.account_info() is not None
+        except Exception:
+            return False
+
+    def _empty(self, *, as_df: bool):
+        return pd.DataFrame() if as_df else []
 
     def ensure_symbol(self, symbol: str) -> bool:
         """
         Ensure symbol exists and is visible in MarketWatch.
         """
         with self.lock:
-            if mt5.account_info() is None:
+            if not self._ensure_connected():
                 self.logger.error(f"[DataFetcher] MT5 not connected. {self._err()}")
                 return False
 
-            info = mt5.symbol_info(symbol)
+            try:
+                info = mt5.symbol_info(symbol)
+            except Exception as e:
+                self.logger.error(f"[DataFetcher] symbol_info({symbol}) exception: {e}")
+                return False
+
             if info is None:
                 self.logger.error(f"[DataFetcher] Symbol not found: {symbol}. {self._err()}")
                 return False
 
             if not info.visible:
-                if not mt5.symbol_select(symbol, True):
+                try:
+                    selected = mt5.symbol_select(symbol, True)
+                except Exception as e:
+                    self.logger.error(f"[DataFetcher] symbol_select({symbol}) exception: {e}")
+                    return False
+
+                if not selected:
                     self.logger.error(f"[DataFetcher] symbol_select({symbol}) failed. {self._err()}")
                     return False
 
@@ -60,7 +91,12 @@ class DataFetcher:
             if not self.ensure_symbol(symbol):
                 return None
 
-            t = mt5.symbol_info_tick(symbol)
+            try:
+                t = mt5.symbol_info_tick(symbol)
+            except Exception as e:
+                self.logger.error(f"[DataFetcher] symbol_info_tick({symbol}) exception: {e}")
+                return None
+
             if t is None:
                 self.logger.warning(f"[DataFetcher] symbol_info_tick({symbol}) returned None. {self._err()}")
                 return None
@@ -90,12 +126,17 @@ class DataFetcher:
         """
         with self.lock:
             if not self.ensure_symbol(symbol):
-                return pd.DataFrame() if as_df else []
+                return self._empty(as_df=as_df)
 
-            rates = mt5.copy_rates_from_pos(symbol, timeframe, start_pos, count)
+            try:
+                rates = mt5.copy_rates_from_pos(symbol, timeframe, start_pos, count)
+            except Exception as e:
+                self.logger.error(f"[DataFetcher] copy_rates_from_pos({symbol}) exception: {e}")
+                return self._empty(as_df=as_df)
+
             if rates is None or len(rates) == 0:
                 self.logger.warning(f"[DataFetcher] No rates returned for {symbol}. {self._err()}")
-                return pd.DataFrame() if as_df else []
+                return self._empty(as_df=as_df)
 
             if as_df:
                 return pd.DataFrame(rates)
@@ -116,12 +157,17 @@ class DataFetcher:
         """
         with self.lock:
             if not self.ensure_symbol(symbol):
-                return pd.DataFrame() if as_df else []
+                return self._empty(as_df=as_df)
 
-            rates = mt5.copy_rates_range(symbol, timeframe, date_from, date_to)
+            try:
+                rates = mt5.copy_rates_range(symbol, timeframe, date_from, date_to)
+            except Exception as e:
+                self.logger.error(f"[DataFetcher] copy_rates_range({symbol}) exception: {e}")
+                return self._empty(as_df=as_df)
+
             if rates is None or len(rates) == 0:
                 self.logger.warning(f"[DataFetcher] No rates in range for {symbol}. {self._err()}")
-                return pd.DataFrame() if as_df else []
+                return self._empty(as_df=as_df)
 
             if as_df:
                 return pd.DataFrame(rates)

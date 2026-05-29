@@ -65,8 +65,8 @@ class MarketPolicy:
     unknown_recheck_attempts: int = 3
     unknown_recheck_delay_sec: int = 10
 
-    # after unknown persists, we DEGRADE (not panic)
-    unknown_degrade_mode: RunMode = RunMode.MANAGE_ONLY
+    # after unknown persists, stay asleep (not panic)
+    unknown_degrade_mode: RunMode = RunMode.SLEEP
 
     # closed polling
     sleep_when_closed_sec: int = 60
@@ -178,13 +178,12 @@ class PolicyEngine:
         # 3) Weekend handling (forex/stocks typically no trading; crypto allowed)
         if now_is_weekend and not policy.allow_weekend:
             cb = on_weekend
-            # If keeping exposure, we manage only (or sleep, but manage_only keeps the bot alive to monitor).
-            mode = RunMode.MANAGE_ONLY if cb == CloseBehavior.KEEP_OPEN else RunMode.STOP
+            mode = RunMode.SLEEP if cb == CloseBehavior.KEEP_OPEN else RunMode.STOP
             return PolicyDecision(
                 mode=mode,
                 close_behavior=cb,
                 reason=StopReason.WEEKEND,
-                sleep_seconds=policy.sleep_when_closed_sec if mode == RunMode.MANAGE_ONLY else 0,
+                sleep_seconds=policy.sleep_when_closed_sec if mode == RunMode.SLEEP else 0,
                 notes="weekend policy applied",
             )
 
